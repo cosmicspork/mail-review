@@ -1,0 +1,29 @@
+[package]
+name = "mail-review"
+version = "0.1.0"
+license = "MIT"
+edition = "2024"
+description = "Mail for agents that reads and saves drafts, never sends, and saves nothing without review"
+repository = "https://github.com/cosmicspork/mail-review"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "mail-review"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = "3"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+toml = "1.2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["process"] }
