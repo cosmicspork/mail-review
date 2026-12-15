@@ -1,0 +1,546 @@
+{
+  "instance": "2a60724c18e0f73cf0ca26aef838b3819e30a21b2d92039816aaaf4ed689cb90",
+  "label": "tracon/v1/plugin-call",
+  "note": "Caller-context wire format v1 (provisional; shared by jira-review, sql-review, mail-review and Tracon's plugin host). seed is the raw ed25519 secret key, used as SigningKey::from_bytes(seed): it is NOT a Tracon Identity seed, which derives its key through HKDF. signing_bytes = ASCII label || u32 big-endian length || canonical JSON of the context without signature (keys sorted by byte order, no whitespace, serde_json escaping, integers only). Each refused case is checked with a fresh nonce cache at now_ms, except the one marked after: valid, which follows the valid context in the same cache. valid_preview_token is a valid context for the same call carrying the optional preview_token, as on a call dispatched from an approved card whose preview returned a token; check it with a fresh nonce cache.",
+  "now_ms": 1794900000000,
+  "plugin_token": "mail-review-test-plugin-token",
+  "public_key": "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664",
+  "refused": [
+    {
+      "call": {
+        "arguments": {
+          "account": "work",
+          "body": "Shipped.\n",
+          "cc": [],
+          "subject": "Ship it",
+          "to": [
+            "ada@example.com"
+          ]
+        },
+        "tool": "draft_save"
+      },
+      "check": 1,
+      "context": {
+        "approval_id": "apv-0001",
+        "arguments_sha256": "7ed05a227339d682556c07880a9fb774579bb6f670cadb8852d5cf4edc2866a0",
+        "caller": {
+          "harness": "claude",
+          "kind": "agent",
+          "session": "01a1e94c-d876-7750-b2c0-2aa620c31655"
+        },
+        "channel": "personal",
+        "credentials": {
+          "mail-write-work": {
+            "PASSWORD": "not-a-real-password",
+            "USERNAME": "me@example.com"
+          }
+        },
+        "expires_ms": 1794900029000,
+        "instance": "2a60724c18e0f73cf0ca26aef838b3819e30a21b2d92039816aaaf4ed689cb90",
+        "issued_ms": 1794899999000,
+        "nonce": "0000000000000000000000005eed0001",
+        "plugin": "mail-review",
+        "signature": "5788e88cd6ea941487c9849c12ddd93035c8e59ea6478c6d80b7d26e0c40a3333dc585d8e36588ae39c9744acac46ab10a38572230796a19c5bf48bcb9e5910c",
+        "tool": "draft_save",
+        "v": 2
+      },
+      "expect": "refused",
+      "name": "wrong v"
+    },
+    {
+      "call": {
+        "arguments": {
+          "account": "work",
+          "body": "Shipped.\n",
+          "cc": [],
+          "subject": "Ship it",
+          "to": [
+            "ada@example.com"
+          ]
+        },
+        "tool": "draft_save"
+      },
+      "check": 1,
+      "context": {
+        "approval_id": "apv-0001",
+        "arguments_sha256": "7ed05a227339d682556c07880a9fb774579bb6f670cadb8852d5cf4edc2866a0",
+        "caller": {
+          "harness": "claude",
+          "kind": "agent",
+          "session": "01a1e94c-d876-7750-b2c0-2aa620c31655"
+        },
+        "channel": "personal",
+        "credentials": {
+          "mail-write-work": {
+            "PASSWORD": "not-a-real-password",
+            "USERNAME": "me@example.com"
+          }
+        },
+        "expires_ms": 1794900029000,
+        "instance": "2a60724c18e0f73cf0ca26aef838b3819e30a21b2d92039816aaaf4ed689cb90",
+        "issued_ms": 1794899999000,
+        "nonce": "0000000000000000000000005eed0002",
+        "plugin": "jira-review",
+        "signature": "5c0fcd1d70316e54f90c6f3d7ed3043de3db9d83c241505ba209b0e95d6f589a8b71dcdc47d9b6a7998458051c8c96b8979741426747e953addb8bb1d50b150a",
+        "tool": "draft_save",
+        "v": 1
+      },
+      "expect": "refused",
+      "name": "wrong plugin"
+    },
+    {
+      "call": {
+        "arguments": {
+          "account": "work",
+          "body": "Shipped.\n",
+          "cc": [],
+          "subject": "Ship it",
+          "to": [
+            "ada@example.com"
+          ]
+        },
+        "tool": "draft_save"
+      },
+      "check": 2,
+      "context": {
+        "approval_id": "apv-0001",
+        "arguments_sha256": "7ed05a227339d682556c07880a9fb774579bb6f670cadb8852d5cf4edc2866a0",
+        "caller": {
+          "harness": "claude",
+          "kind": "agent",
+          "session": "01a1e94c-d876-7750-b2c0-2aa620c31655"
+        },
+        "channel": "personal",
+        "credentials": {
+          "mail-write-work": {
+            "PASSWORD": "not-a-real-password",
+            "USERNAME": "me@example.com"
+          }
+        },
+        "expires_ms": 1794900029000,
+        "instance": "9e78bcb94091b75109fd6773524fc8d6a4f8a6dfb3dae39a9c26c5001879bcf3",
+        "issued_ms": 1794899999000,
+        "nonce": "0000000000000000000000005eed0003",
+        "plugin": "mail-review",
+        "signature": "386c259b458a09a4f5c9fe7a50aecda5bdbe82186ab039096e0c6b1d997c5ae9c9f7b9ceb1ee28b0cbed4ba9f115d8308f7126ca30c7f1020adf9f41eff4cd06",
+        "tool": "draft_save",
+        "v": 1
+      },
+      "expect": "refused",
+      "name": "wrong instance"
+    },
+    {
+      "call": {
+        "arguments": {
+          "account": "work",
+          "body": "Shipped.\n",
+          "cc": [],
+          "subject": "Ship it",
+          "to": [
+            "ada@example.com"
+          ]
+        },
+        "tool": "draft_save"
+      },
+      "check": 3,
+      "context": {
+        "approval_id": "apv-0001",
+        "arguments_sha256": "7ed05a227339d682556c07880a9fb774579bb6f670cadb8852d5cf4edc2866a0",
+        "caller": {
+          "harness": "claude",
+          "kind": "agent",
+          "session": "01a1e94c-d876-7750-b2c0-2aa620c31655"
+        },
+        "channel": "personal",
+        "credentials": {
+          "mail-write-work": {
+            "PASSWORD": "not-a-real-password",
+            "USERNAME": "me@example.com"
+          }
+        },
+        "expires_ms": 1794900029000,
+        "instance": "2a60724c18e0f73cf0ca26aef838b3819e30a21b2d92039816aaaf4ed689cb90",
+        "issued_ms": 1794899999000,
+        "nonce": "0000000000000000000000005eed0004",
+        "plugin": "mail-review",
+        "signature": "d4791acfe3d6ce309f0ed0ec261dde95ad345b17510f81aca311689159aa151fb3924eb2578d532d24ae376eee21043763fca8e0527c05a560cade4d76a96f0d",
+        "tool": "search",
+        "v": 1
+      },
+      "expect": "refused",
+      "name": "wrong tool"
+    },
+    {
+      "call": {
+        "arguments": {
+          "account": "work",
+          "body": "Shipped.\n",
+          "cc": [],
+          "subject": "Ship something else",
+          "to": [
+            "ada@example.com"
+          ]
+        },
+        "tool": "draft_save"
+      },
+      "check": 3,
+      "context": {
+        "approval_id": "apv-0001",
+        "arguments_sha256": "7ed05a227339d682556c07880a9fb774579bb6f670cadb8852d5cf4edc2866a0",
+        "caller": {
+          "harness": "claude",
+          "kind": "agent",
+          "session": "01a1e94c-d876-7750-b2c0-2aa620c31655"
+        },
+        "channel": "personal",
+        "credentials": {
+          "mail-write-work": {
+            "PASSWORD": "not-a-real-password",
+            "USERNAME": "me@example.com"
+          }
+        },
+        "expires_ms": 1794900029000,
+        "instance": "2a60724c18e0f73cf0ca26aef838b3819e30a21b2d92039816aaaf4ed689cb90",
+        "issued_ms": 1794899999000,
+        "nonce": "0000000000000000000000005eed0005",
+        "plugin": "mail-review",
+        "signature": "eb10020a3ca238bcfaad2b62d7ae8c2d59603bf5cf827f449cb9a834706ffcd901ec172bac4f11fa7ec9ef05fd8ed0c04b83ff00618f207be137394f1c66a508",
+        "tool": "draft_save",
+        "v": 1
+      },
+      "expect": "refused",
+      "name": "wrong arguments hash"
+    },
+    {
+      "call": {
+        "arguments": {
+          "account": "work",
+          "body": "Shipped.\n",
+          "cc": [],
+          "subject": "Ship it",
+          "to": [
+            "ada@example.com"
+          ]
+        },
+        "tool": "draft_save"
+      },
+      "check": 4,
+      "context": {
+        "approval_id": "apv-0001",
+        "arguments_sha256": "7ed05a227339d682556c07880a9fb774579bb6f670cadb8852d5cf4edc2866a0",
+        "caller": {
+          "harness": "claude",
+          "kind": "agent",
+          "session": "01a1e94c-d876-7750-b2c0-2aa620c31655"
+        },
+        "channel": "personal",
+        "credentials": {
+          "mail-write-work": {
+            "PASSWORD": "not-a-real-password",
+            "USERNAME": "me@example.com"
+          }
+        },
+        "expires_ms": 1794900029000,
+        "instance": "2a60724c18e0f73cf0ca26aef838b3819e30a21b2d92039816aaaf4ed689cb90",
+        "issued_ms": 1794899999000,
+        "nonce": "0000000000000000000000005eed0006",
+        "plugin": "mail-review",
+        "signature": "4f9c84bc99d32ebfdf68e167bb3ee009ed540e57c1359706cc5afebca9d55ea7b81b30c471a81b31370a6c3d8e97f241e5281fa57948cba1093167865075d007",
+        "tool": "draft_save",
+        "v": 1
+      },
+      "expect": "refused",
+      "name": "bad signature"
+    },
+    {
+      "call": {
+        "arguments": {
+          "account": "work",
+          "body": "Shipped.\n",
+          "cc": [],
+          "subject": "Ship it",
+          "to": [
+            "ada@example.com"
+          ]
+        },
+        "tool": "draft_save"
+      },
+      "check": 5,
+      "context": {
+        "approval_id": "apv-0001",
+        "arguments_sha256": "7ed05a227339d682556c07880a9fb774579bb6f670cadb8852d5cf4edc2866a0",
+        "caller": {
+          "harness": "claude",
+          "kind": "agent",
+          "session": "01a1e94c-d876-7750-b2c0-2aa620c31655"
+        },
+        "channel": "personal",
+        "credentials": {
+          "mail-write-work": {
+            "PASSWORD": "not-a-real-password",
+            "USERNAME": "me@example.com"
+          }
+        },
+        "expires_ms": 1794899990000,
+        "instance": "2a60724c18e0f73cf0ca26aef838b3819e30a21b2d92039816aaaf4ed689cb90",
+        "issued_ms": 1794899930000,
+        "nonce": "0000000000000000000000005eed0007",
+        "plugin": "mail-review",
+        "signature": "371f7cb94d9f3fa3791789373c5d1efbb71661680973a9397b4d149e7adfc2b49c30a197e5e91cb95188983320d9496df27067888e57c467dbb96baa812e7a02",
+        "tool": "draft_save",
+        "v": 1
+      },
+      "expect": "refused",
+      "name": "expired"
+    },
+    {
+      "call": {
+        "arguments": {
+          "account": "work",
+          "body": "Shipped.\n",
+          "cc": [],
+          "subject": "Ship it",
+          "to": [
+            "ada@example.com"
+          ]
+        },
+        "tool": "draft_save"
+      },
+      "check": 5,
+      "context": {
+        "approval_id": "apv-0001",
+        "arguments_sha256": "7ed05a227339d682556c07880a9fb774579bb6f670cadb8852d5cf4edc2866a0",
+        "caller": {
+          "harness": "claude",
+          "kind": "agent",
+          "session": "01a1e94c-d876-7750-b2c0-2aa620c31655"
+        },
+        "channel": "personal",
+        "credentials": {
+          "mail-write-work": {
+            "PASSWORD": "not-a-real-password",
+            "USERNAME": "me@example.com"
+          }
+        },
+        "expires_ms": 1794900040000,
+        "instance": "2a60724c18e0f73cf0ca26aef838b3819e30a21b2d92039816aaaf4ed689cb90",
+        "issued_ms": 1794900010000,
+        "nonce": "0000000000000000000000005eed0008",
+        "plugin": "mail-review",
+        "signature": "8569ae3f3a2bbe8922ce7f1e7108884e16cc9b700bc0ec1dc8750b946ef1248ed4deec5e2040752472304a34b760411374f51b1ce4fc5b6c9868a116ab91b00f",
+        "tool": "draft_save",
+        "v": 1
+      },
+      "expect": "refused",
+      "name": "issued too far ahead"
+    },
+    {
+      "call": {
+        "arguments": {
+          "account": "work",
+          "body": "Shipped.\n",
+          "cc": [],
+          "subject": "Ship it",
+          "to": [
+            "ada@example.com"
+          ]
+        },
+        "tool": "draft_save"
+      },
+      "check": 5,
+      "context": {
+        "approval_id": "apv-0001",
+        "arguments_sha256": "7ed05a227339d682556c07880a9fb774579bb6f670cadb8852d5cf4edc2866a0",
+        "caller": {
+          "harness": "claude",
+          "kind": "agent",
+          "session": "01a1e94c-d876-7750-b2c0-2aa620c31655"
+        },
+        "channel": "personal",
+        "credentials": {
+          "mail-write-work": {
+            "PASSWORD": "not-a-real-password",
+            "USERNAME": "me@example.com"
+          }
+        },
+        "expires_ms": 1794900060000,
+        "instance": "2a60724c18e0f73cf0ca26aef838b3819e30a21b2d92039816aaaf4ed689cb90",
+        "issued_ms": 1794899999000,
+        "nonce": "0000000000000000000000005eed0009",
+        "plugin": "mail-review",
+        "signature": "6c6a78be481935aa479269a9879c812233f3e75f107c3e09d1a4ff51ff85f42891591aae1d91bf3ea5c5adcbbc6ea5bfb94ea5d817f8190cfe0a016777476a0d",
+        "tool": "draft_save",
+        "v": 1
+      },
+      "expect": "refused",
+      "name": "window over 60 s"
+    },
+    {
+      "call": {
+        "arguments": {
+          "account": "work",
+          "body": "Shipped.\n",
+          "cc": [],
+          "subject": "Ship it",
+          "to": [
+            "ada@example.com"
+          ]
+        },
+        "tool": "draft_save"
+      },
+      "check": 7,
+      "context": {
+        "approval_id": null,
+        "arguments_sha256": "7ed05a227339d682556c07880a9fb774579bb6f670cadb8852d5cf4edc2866a0",
+        "caller": {
+          "harness": "claude",
+          "kind": "agent",
+          "session": "01a1e94c-d876-7750-b2c0-2aa620c31655"
+        },
+        "channel": "personal",
+        "credentials": {
+          "mail-write-work": {
+            "PASSWORD": "not-a-real-password",
+            "USERNAME": "me@example.com"
+          }
+        },
+        "expires_ms": 1794900029000,
+        "instance": "2a60724c18e0f73cf0ca26aef838b3819e30a21b2d92039816aaaf4ed689cb90",
+        "issued_ms": 1794899999000,
+        "nonce": "0000000000000000000000005eed000a",
+        "plugin": "mail-review",
+        "signature": "ca068f8834201d1f635fa7509fe8dd148c3febb0f6a875ee4c809214bfe5c26381843b0dc3f0a20b78a3e1bfcd9211421081a2a83b82b3f06d03597b6862cc04",
+        "tool": "draft_save",
+        "v": 1
+      },
+      "expect": "refused",
+      "name": "write without approval_id"
+    },
+    {
+      "after": "valid",
+      "call": {
+        "arguments": {
+          "account": "work",
+          "body": "Shipped.\n",
+          "cc": [],
+          "subject": "Ship it",
+          "to": [
+            "ada@example.com"
+          ]
+        },
+        "tool": "draft_save"
+      },
+      "check": 6,
+      "context": {
+        "approval_id": "apv-0001",
+        "arguments_sha256": "7ed05a227339d682556c07880a9fb774579bb6f670cadb8852d5cf4edc2866a0",
+        "caller": {
+          "harness": "claude",
+          "kind": "agent",
+          "session": "01a1e94c-d876-7750-b2c0-2aa620c31655"
+        },
+        "channel": "personal",
+        "credentials": {
+          "mail-write-work": {
+            "PASSWORD": "not-a-real-password",
+            "USERNAME": "me@example.com"
+          }
+        },
+        "expires_ms": 1794900029000,
+        "instance": "2a60724c18e0f73cf0ca26aef838b3819e30a21b2d92039816aaaf4ed689cb90",
+        "issued_ms": 1794899999000,
+        "nonce": "0000000000000000000000005eed0000",
+        "plugin": "mail-review",
+        "signature": "9dd27d57e16df54bbacf243be1a1284abbfbf0560222d6cbf19ce0d503d764d5fc2583bae4555ea1a5f3bc2e904509937d60fb8389069398c60c7752e82e0e0b",
+        "tool": "draft_save",
+        "v": 1
+      },
+      "expect": "refused",
+      "name": "replayed nonce"
+    }
+  ],
+  "seed": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+  "valid": {
+    "arguments_canonical": "{\"account\":\"work\",\"body\":\"Shipped.\\n\",\"cc\":[],\"subject\":\"Ship it\",\"to\":[\"ada@example.com\"]}",
+    "call": {
+      "arguments": {
+        "account": "work",
+        "body": "Shipped.\n",
+        "cc": [],
+        "subject": "Ship it",
+        "to": [
+          "ada@example.com"
+        ]
+      },
+      "tool": "draft_save"
+    },
+    "context": {
+      "approval_id": "apv-0001",
+      "arguments_sha256": "7ed05a227339d682556c07880a9fb774579bb6f670cadb8852d5cf4edc2866a0",
+      "caller": {
+        "harness": "claude",
+        "kind": "agent",
+        "session": "01a1e94c-d876-7750-b2c0-2aa620c31655"
+      },
+      "channel": "personal",
+      "credentials": {
+        "mail-write-work": {
+          "PASSWORD": "not-a-real-password",
+          "USERNAME": "me@example.com"
+        }
+      },
+      "expires_ms": 1794900029000,
+      "instance": "2a60724c18e0f73cf0ca26aef838b3819e30a21b2d92039816aaaf4ed689cb90",
+      "issued_ms": 1794899999000,
+      "nonce": "0000000000000000000000005eed0000",
+      "plugin": "mail-review",
+      "signature": "9dd27d57e16df54bbacf243be1a1284abbfbf0560222d6cbf19ce0d503d764d5fc2583bae4555ea1a5f3bc2e904509937d60fb8389069398c60c7752e82e0e0b",
+      "tool": "draft_save",
+      "v": 1
+    },
+    "signature": "9dd27d57e16df54bbacf243be1a1284abbfbf0560222d6cbf19ce0d503d764d5fc2583bae4555ea1a5f3bc2e904509937d60fb8389069398c60c7752e82e0e0b",
+    "signing_bytes_hex": "747261636f6e2f76312f706c7567696e2d63616c6c000002237b22617070726f76616c5f6964223a226170762d30303031222c22617267756d656e74735f736861323536223a2237656430356132323733333964363832353536633037383830613966623737343537396262366636373063616462383835326435636634656463323836366130222c2263616c6c6572223a7b226861726e657373223a22636c61756465222c226b696e64223a226167656e74222c2273657373696f6e223a2230316131653934632d643837362d373735302d623263302d326161363230633331363535227d2c226368616e6e656c223a22706572736f6e616c222c2263726564656e7469616c73223a7b226d61696c2d77726974652d776f726b223a7b2250415353574f5244223a226e6f742d612d7265616c2d70617373776f7264222c22555345524e414d45223a226d65406578616d706c652e636f6d227d7d2c22657870697265735f6d73223a313739343930303032393030302c22696e7374616e6365223a2232613630373234633138653066373363663063613236616566383338623338313965333061323162326439323033393831366161616634656436383963623930222c226973737565645f6d73223a313739343839393939393030302c226e6f6e6365223a223030303030303030303030303030303030303030303030303565656430303030222c22706c7567696e223a226d61696c2d726576696577222c22746f6f6c223a2264726166745f73617665222c2276223a317d"
+  },
+  "valid_preview_token": {
+    "arguments_canonical": "{\"account\":\"work\",\"body\":\"Shipped.\\n\",\"cc\":[],\"subject\":\"Ship it\",\"to\":[\"ada@example.com\"]}",
+    "call": {
+      "arguments": {
+        "account": "work",
+        "body": "Shipped.\n",
+        "cc": [],
+        "subject": "Ship it",
+        "to": [
+          "ada@example.com"
+        ]
+      },
+      "tool": "draft_save"
+    },
+    "context": {
+      "approval_id": "apv-0001",
+      "arguments_sha256": "7ed05a227339d682556c07880a9fb774579bb6f670cadb8852d5cf4edc2866a0",
+      "caller": {
+        "harness": "claude",
+        "kind": "agent",
+        "session": "01a1e94c-d876-7750-b2c0-2aa620c31655"
+      },
+      "channel": "personal",
+      "credentials": {
+        "mail-write-work": {
+          "PASSWORD": "not-a-real-password",
+          "USERNAME": "me@example.com"
+        }
+      },
+      "expires_ms": 1794900029000,
+      "instance": "2a60724c18e0f73cf0ca26aef838b3819e30a21b2d92039816aaaf4ed689cb90",
+      "issued_ms": 1794899999000,
+      "nonce": "0000000000000000000000005eed0064",
+      "plugin": "mail-review",
+      "preview_token": "{\"drafts\":\"Drafts\",\"uidvalidity\":\"1700000000\"}",
+      "signature": "1139ab456db4532a4484fa052889da83a2fabac7c9ac4f56d2e07be8148a2859d2cc1580eee041b577c72e0bf6a112ff2e19780f2618bb64033cd94a82aa9b04",
+      "tool": "draft_save",
+      "v": 1
+    },
+    "signature": "1139ab456db4532a4484fa052889da83a2fabac7c9ac4f56d2e07be8148a2859d2cc1580eee041b577c72e0bf6a112ff2e19780f2618bb64033cd94a82aa9b04",
+    "signing_bytes_hex": "747261636f6e2f76312f706c7567696e2d63616c6c0000026c7b22617070726f76616c5f6964223a226170762d30303031222c22617267756d656e74735f736861323536223a2237656430356132323733333964363832353536633037383830613966623737343537396262366636373063616462383835326435636634656463323836366130222c2263616c6c6572223a7b226861726e657373223a22636c61756465222c226b696e64223a226167656e74222c2273657373696f6e223a2230316131653934632d643837362d373735302d623263302d326161363230633331363535227d2c226368616e6e656c223a22706572736f6e616c222c2263726564656e7469616c73223a7b226d61696c2d77726974652d776f726b223a7b2250415353574f5244223a226e6f742d612d7265616c2d70617373776f7264222c22555345524e414d45223a226d65406578616d706c652e636f6d227d7d2c22657870697265735f6d73223a313739343930303032393030302c22696e7374616e6365223a2232613630373234633138653066373363663063613236616566383338623338313965333061323162326439323033393831366161616634656436383963623930222c226973737565645f6d73223a313739343839393939393030302c226e6f6e6365223a223030303030303030303030303030303030303030303030303565656430303634222c22706c7567696e223a226d61696c2d726576696577222c22707265766965775f746f6b656e223a227b5c226472616674735c223a5c224472616674735c222c5c2275696476616c69646974795c223a5c22313730303030303030305c227d222c22746f6f6c223a2264726166745f73617665222c2276223a317d"
+  }
+}
