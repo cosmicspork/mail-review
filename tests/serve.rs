@@ -240,7 +240,7 @@ async fn a_call_whose_context_does_not_verify_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_write_without_an_approval_is_refused_and_with_one_is_not_implemented() {
+async fn a_write_needs_an_approval_an_account_and_its_login() {
     let dir = tempfile::tempdir().unwrap();
     let mut plugin = Plugin::start(dir.path()).await;
     let args = json!({ "account": "work", "to": ["ada@example.com"], "subject": "Hi",
@@ -254,18 +254,67 @@ async fn a_write_without_an_approval_is_refused_and_with_one_is_not_implemented(
         .await;
     assert_eq!(refused_at(&v), 7);
 
-    let mut write_lent = lent();
-    write_lent["mail-write-work"] = json!({ "USERNAME": "me@example.com", "PASSWORD": "w" });
+    let said = |v: &Value| {
+        let (is_error, said) = text(v);
+        assert!(is_error, "{v}");
+        said.as_str().unwrap().to_string()
+    };
+    let approved = |args: &Value, lent: Value| signed("draft_save", args, Some("apv-1"), lent);
+    let v = plugin
+        .call("draft_save", args.clone(), Some(approved(&args, lent())))
+        .await;
+    assert!(said(&v).contains("\"work\" is not configured"), "{v}");
+
+    configure(dir.path(), CLOSED);
+    // mail-write is lent to an approved call, but IMAP saves with the
+    // account's mail login: without it nothing is tried.
+    let write_only = json!({ "mail-write-work": { "TOKEN": "w" } });
     let v = plugin
         .call(
             "draft_save",
             args.clone(),
-            Some(signed("draft_save", &args, Some("apv-1"), write_lent)),
+            Some(approved(&args, write_only)),
         )
         .await;
-    let (is_error, said) = text(&v);
-    assert!(is_error, "{v}");
-    assert!(said.as_str().unwrap().contains("not implemented"), "{said}");
+    assert!(said(&v).contains("lent no mail-work login"), "{v}");
+    assert!(said(&v).contains("nothing was saved"), "{v}");
+
+    // Lent both, it reaches for the server, which is not there.
+    let mut both = lent();
+    both["mail-write-work"] = json!({ "TOKEN": "not-a-real-token" });
+    let v = plugin
+        .call("draft_save", args.clone(), Some(approved(&args, both)))
+        .await;
+    assert!(said(&v).starts_with("server unreachable"), "{v}");
+    assert!(!v.to_string().contains("not-a-real-password"));
+    assert!(!v.to_string().contains("not-a-real-token"));
+
+    let bad = json!({ "account": "work", "to": ["nobody"], "subject": "Hi", "body": "" });
+    let v = plugin
+        .call("draft_save", bad.clone(), Some(approved(&bad, lent())))
+        .await;
+    assert!(said(&v).contains("nothing was saved"), "{v}");
+
+    // A token that is not this plugin's, or does not fit the call, is a
+    // malformed call.
+    let mut ctx = unsigned("draft_save", &args, Some("apv-2"), lent());
+    ctx["preview_token"] = json!(r#"{"replace":"imap:1:2:x"}"#);
+    let v = plugin
+        .call(
+            "draft_save",
+            args.clone(),
+            Some(contract::sign(&ctx, &key())),
+        )
+        .await;
+    assert_eq!(v["error"]["code"], -32602, "{v}");
+
+    let args = json!({ "account": "proton", "subject": "Hi", "body": "" });
+    let mut proton = lent();
+    proton["mail-proton"] = json!({ "TOKEN": "t" });
+    let v = plugin
+        .call("draft_save", args.clone(), Some(approved(&args, proton)))
+        .await;
+    assert!(said(&v).contains("not implemented yet"), "{v}");
 }
 
 /// An IMAP account on a local port nothing listens on, so no test reaches
@@ -410,7 +459,7 @@ async fn status_shows_the_configured_account_and_what_was_lent_but_no_secret() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn previews_say_reads_change_nothing_and_draft_save_cannot_be_shown_yet() {
+async fn previews_say_reads_change_nothing_and_show_a_new_draft_field_by_field() {
     let dir = tempfile::tempdir().unwrap();
     let mut plugin = Plugin::start(dir.path()).await;
     let args = json!({ "account": "work", "id": "m-1" });
@@ -419,12 +468,64 @@ async fn previews_say_reads_change_nothing_and_draft_save_cannot_be_shown_yet() 
         .await;
     assert_eq!(v["result"]["previewable"], false, "{v}");
 
-    let args = json!({ "account": "work", "subject": "Hi", "body": "Hello.\n" });
+    let args = json!({ "account": "work", "to": ["Ada Lovelace <ada@example.com>", "bob@example.com"],
+                       "subject": "Hi", "body": "Hello.\n" });
     let v = plugin
         .preview(
             "draft_save",
             args.clone(),
             signed("draft_save", &args, None, lent()),
+        )
+        .await;
+    assert_eq!(v["error"]["code"], -32003, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not configured"),
+        "{v}"
+    );
+
+    // A new draft that answers nothing is shown without reaching the
+    // server: there is nothing on it to read.
+    configure(dir.path(), CLOSED);
+    let v = plugin
+        .preview(
+            "draft_save",
+            args.clone(),
+            signed("draft_save", &args, None, lent()),
+        )
+        .await;
+    let p = &v["result"];
+    assert_eq!(p["previewable"], true, "{v}");
+    assert_eq!(
+        p["summary"],
+        "save draft \"Hi\" to Ada Lovelace <ada@example.com>, bob@example.com"
+    );
+    assert_eq!(p["token"], r#"{"replace":null}"#);
+    assert_eq!(
+        p["changes"],
+        json!([
+            { "field": "to", "kind": "text", "argument": "to", "before": null,
+              "after": "Ada Lovelace <ada@example.com>, bob@example.com" },
+            { "field": "cc", "kind": "text", "argument": "cc", "before": null, "after": "" },
+            { "field": "subject", "kind": "text", "argument": "subject", "before": null,
+              "after": "Hi" },
+            { "field": "body", "kind": "prose", "argument": "body", "before": null,
+              "after": "Hello.\n" },
+        ])
+    );
+    let body = p["body"].as_str().unwrap();
+    assert!(body.contains("Nothing is sent."), "{body}");
+    assert!(body.contains("```text\nHello.\n```"), "{body}");
+
+    // A draft the call could not save cannot be previewed either.
+    let bad = json!({ "account": "work", "subject": "Hi", "body": "", "bcc": ["e@example.com"] });
+    let v = plugin
+        .preview(
+            "draft_save",
+            bad.clone(),
+            signed("draft_save", &bad, None, lent()),
         )
         .await;
     assert_eq!(v["error"]["code"], -32003, "{v}");
@@ -522,4 +623,149 @@ async fn a_read_over_serve_uses_the_login_lent_with_it() {
     assert!(is_error, "{v}");
     assert!(said.as_str().unwrap().starts_with("login failed"), "{said}");
     assert!(!v.to_string().contains("wrong-password"));
+}
+
+/// How many messages the work account's INBOX holds.
+async fn inbox_total(plugin: &mut Plugin, lent: &Value) -> u64 {
+    let args = json!({ "account": "work" });
+    let ctx = signed("search", &args, None, lent.clone());
+    let v = plugin.call("search", args, Some(ctx)).await;
+    let (is_error, page) = text(&v);
+    assert!(!is_error, "{v}");
+    page["total"].as_u64().unwrap()
+}
+
+/// Against a real server, only when one is given (see tests/imap.rs): an
+/// approved draft_save saves with the login lent to it, against its card's
+/// token, and a second dispatch of the same approval saves nothing more.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_draft_save_over_serve_saves_once_against_its_card() {
+    let Ok(at) = std::env::var("MAIL_REVIEW_IMAP_TEST") else {
+        return;
+    };
+    let (host, port) = at.rsplit_once(':').unwrap();
+    let ca = std::env::var("MAIL_REVIEW_IMAP_TEST_CA").unwrap();
+    let password = std::env::var("MAIL_REVIEW_IMAP_TEST_PASSWORD").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    // Every user has an INBOX, so it stands in for the drafts folder here.
+    configure(
+        dir.path(),
+        &format!(
+            "[accounts.work]\nadapter = \"imap\"\nhost = \"{host}\"\nport = {port}\n\
+             tls_trust = \"{ca}\"\ndrafts_folder = \"INBOX\"\n"
+        ),
+    );
+    let mut plugin = Plugin::start(dir.path()).await;
+    let user = format!("servedraft-{}-{}", std::process::id(), now_ms());
+    let good = json!({ "mail-work": { "USERNAME": user, "PASSWORD": password },
+                       "mail-write-work": { "TOKEN": "unused-by-imap" } });
+    let approved = |args: &Value, approval: &str, token: &Value| {
+        let mut ctx = unsigned("draft_save", args, Some(approval), good.clone());
+        ctx["preview_token"] = token.clone();
+        contract::sign(&ctx, &key())
+    };
+    let ok = |v: &Value| {
+        let (is_error, said) = text(v);
+        assert!(!is_error, "{v}");
+        said
+    };
+
+    let first = json!({ "account": "work", "to": ["ada@example.com"], "subject": "Hi",
+                        "body": "Hello.\n" });
+    // Without an approval, nothing is saved.
+    let v = plugin
+        .call(
+            "draft_save",
+            first.clone(),
+            Some(signed("draft_save", &first, None, good.clone())),
+        )
+        .await;
+    assert_eq!(refused_at(&v), 7);
+    assert_eq!(inbox_total(&mut plugin, &good).await, 0);
+
+    let p = plugin
+        .preview(
+            "draft_save",
+            first.clone(),
+            signed("draft_save", &first, None, good.clone()),
+        )
+        .await;
+    let token = p["result"]["token"].clone();
+    assert_eq!(token, r#"{"replace":null}"#, "{p}");
+    let v = plugin
+        .call(
+            "draft_save",
+            first.clone(),
+            Some(approved(&first, "apv-1", &token)),
+        )
+        .await;
+    let saved = ok(&v);
+    assert_eq!(saved["sent"], false);
+    let id = saved["id"].as_str().unwrap().to_string();
+    assert!(!v.to_string().contains(&password));
+    let args = json!({ "account": "work", "id": id });
+    let v = plugin
+        .call(
+            "read",
+            args.clone(),
+            Some(signed("read", &args, None, good.clone())),
+        )
+        .await;
+    assert_eq!(ok(&v)["subject"], "Hi");
+
+    // Two cards to replace it, shown while it is unchanged.
+    let second = json!({ "account": "work", "subject": "Hi again", "body": "Hello?\n",
+                         "replace": id });
+    let third = json!({ "account": "work", "subject": "Third", "body": "Hello!\n",
+                        "replace": id });
+    let mut tokens = Vec::new();
+    for args in [&second, &third] {
+        let p = plugin
+            .preview(
+                "draft_save",
+                args.clone(),
+                signed("draft_save", args, None, good.clone()),
+            )
+            .await;
+        let changes = &p["result"]["changes"];
+        assert_eq!(changes[2]["before"], "Hi", "{p}");
+        tokens.push(p["result"]["token"].clone());
+    }
+    assert_eq!(tokens[0], tokens[1]);
+
+    let v = plugin
+        .call(
+            "draft_save",
+            third.clone(),
+            Some(approved(&third, "apv-3", &tokens[1])),
+        )
+        .await;
+    let replaced = ok(&v);
+    assert_eq!(replaced["replaced"], id.as_str());
+    assert_eq!(inbox_total(&mut plugin, &good).await, 1);
+
+    // The other card's draft has changed since: stale, and nothing saved.
+    let v = plugin
+        .call(
+            "draft_save",
+            second.clone(),
+            Some(approved(&second, "apv-2", &tokens[0])),
+        )
+        .await;
+    assert_eq!(v["error"]["code"], -32002, "{v}");
+    assert_eq!(v["error"]["data"]["stale"], true, "{v}");
+    assert_eq!(inbox_total(&mut plugin, &good).await, 1);
+
+    // The same approval dispatched again finds what it saved.
+    let v = plugin
+        .call(
+            "draft_save",
+            third.clone(),
+            Some(approved(&third, "apv-3", &tokens[1])),
+        )
+        .await;
+    let again = ok(&v);
+    assert_eq!(again["already_saved"], true, "{again}");
+    assert_eq!(again["id"], replaced["id"]);
+    assert_eq!(inbox_total(&mut plugin, &good).await, 1);
 }

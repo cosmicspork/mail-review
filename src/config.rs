@@ -14,6 +14,8 @@
 //! tls = "implicit"        # or "starttls"
 //! tls_trust = "system"    # or the absolute path of a PEM file: its certificates
 //!                         # are then the only ones trusted
+//! drafts_folder = "Drafts" # where draft_save saves; the folder the server marks
+//!                         # \Drafts (SPECIAL-USE) unless given
 //!
 //! [accounts.other]
 //! adapter = "proton-local-api"
@@ -118,6 +120,9 @@ pub enum Account {
         port: u16,
         tls: Tls,
         tls_trust: TlsTrust,
+        /// The folder drafts are saved in, by name as `folders` lists it;
+        /// `None` for the one the server marks `\Drafts`.
+        drafts_folder: Option<String>,
     },
     ProtonLocalApi {
         base_url: String,
@@ -140,6 +145,7 @@ impl Account {
                 port,
                 tls,
                 tls_trust,
+                drafts_folder,
             } => json!({
                 "adapter": self.adapter(),
                 "host": host,
@@ -149,6 +155,7 @@ impl Account {
                     TlsTrust::System => "system".to_string(),
                     TlsTrust::Pem(p) => p.display().to_string(),
                 },
+                "drafts_folder": drafts_folder,
             }),
             Account::ProtonLocalApi { base_url } => json!({
                 "adapter": self.adapter(),
@@ -166,6 +173,7 @@ enum RawAccount {
         port: Option<u16>,
         tls: Option<Tls>,
         tls_trust: Option<String>,
+        drafts_folder: Option<String>,
     },
     ProtonLocalApi {
         base_url: String,
@@ -194,6 +202,7 @@ fn account(name: &str, raw: RawAccount) -> Result<Account, String> {
             port,
             tls,
             tls_trust,
+            drafts_folder,
         } => {
             if host.trim().is_empty() || host.contains(['/', ' ']) {
                 return Err(format!("accounts.{name}.host {host:?} is not a host name"));
@@ -215,11 +224,19 @@ fn account(name: &str, raw: RawAccount) -> Result<Account, String> {
                     ));
                 }
             };
+            if let Some(f) = &drafts_folder
+                && (f.trim().is_empty() || f.chars().any(char::is_control))
+            {
+                return Err(format!(
+                    "accounts.{name}.drafts_folder {f:?} is not a folder name"
+                ));
+            }
             Account::Imap {
                 host,
                 port,
                 tls,
                 tls_trust,
+                drafts_folder,
             }
         }
         RawAccount::ProtonLocalApi { base_url } => {
@@ -322,6 +339,7 @@ mod tests {
         port = 1143
         tls = "starttls"
         tls_trust = "/etc/mail-review/local.pem"
+        drafts_folder = "Entwürfe"
 
         [accounts.other]
         adapter = "proton-local-api"
@@ -339,6 +357,7 @@ mod tests {
                 port: 993,
                 tls: Tls::Implicit,
                 tls_trust: TlsTrust::System,
+                drafts_folder: None,
             }
         );
         assert_eq!(
@@ -348,6 +367,7 @@ mod tests {
                 port: 1143,
                 tls: Tls::Starttls,
                 tls_trust: TlsTrust::Pem("/etc/mail-review/local.pem".into()),
+                drafts_folder: Some("Entwürfe".into()),
             }
         );
         assert_eq!(
@@ -379,6 +399,10 @@ mod tests {
             (
                 "[accounts.a]\nadapter = \"imap\"\nhost = \"h\"\ntls_trust = \"x.pem\"",
                 "tls_trust",
+            ),
+            (
+                "[accounts.a]\nadapter = \"imap\"\nhost = \"h\"\ndrafts_folder = \" \"",
+                "drafts_folder",
             ),
             (
                 "[accounts.a]\nadapter = \"proton-local-api\"\nbase_url = \"ftp://h\"",

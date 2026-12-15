@@ -4,6 +4,12 @@
 //! `EXAMINE` (read-only, so no flag can change), fetches bodies with
 //! `BODY.PEEK[]` (so `\Seen` is never set), and logs out. Nothing is kept.
 //!
+//! Saving a draft is the one write: `APPEND` to the drafts folder (the one
+//! the server marks `\Drafts`, or the account's `drafts_folder`), and for a
+//! replace, `UID STORE` and `UID EXPUNGE` of exactly the old draft's UID,
+//! which needs UIDPLUS. `APPEND` is written beneath async-imap too, as it
+//! drops the APPENDUID the server answers with.
+//!
 //! Built on async-imap (tokio, imap-proto parser) with rustls. imap-proto
 //! does not parse `THREAD` responses, so that one command is written to and
 //! read from the TLS stream beneath async-imap, between two commands, when
@@ -19,7 +25,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_imap::imap_proto::{BodyStructure, Capability, ContentDisposition, Response, Status};
+use async_imap::imap_proto::rfc4315::UidSetMember;
+use async_imap::imap_proto::{
+    BodyStructure, Capability, ContentDisposition, Response, ResponseCode, Status,
+};
 use async_imap::types::{Fetch, Flag, NameAttribute};
 use async_imap::{Authenticator, Client, Session};
 use futures_util::TryStreamExt;
@@ -32,9 +41,10 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
 
 use crate::adapter::{
-    Adapter, Attachment, Body, Error, Folder, Login, Message, Page, Reach, Search, Summary,
-    THREAD_MAX, Thread, ThreadMessage,
+    Adapter, Attachment, Body, Draft, Error, Folder, Login, Message, Page, Reach, Saved, Search,
+    Summary, THREAD_MAX, Thread, ThreadMessage,
 };
+use crate::compose::{self, Compose};
 use crate::config::{Account, Tls, TlsTrust};
 use crate::message;
 use id::{Cursor, MessageId};
@@ -64,9 +74,13 @@ pub struct Imap {
     tls: Tls,
     trust: TlsTrust,
     login: Login,
+    drafts_folder: Option<String>,
     /// Use `THREAD=REFERENCES` when the server offers it. Off only to test
     /// the derived threads servers without it get.
     pub use_thread_extension: bool,
+    /// Use UIDPLUS when the server offers it. Off only to test how a save
+    /// goes on servers without it.
+    pub use_uidplus: bool,
 }
 
 struct Conn {
@@ -182,13 +196,16 @@ impl Imap {
                 port,
                 tls,
                 tls_trust,
+                drafts_folder,
             } => Ok(Self {
                 host: host.clone(),
                 port: *port,
                 tls: *tls,
                 trust: tls_trust.clone(),
                 login,
+                drafts_folder: drafts_folder.clone(),
                 use_thread_extension: true,
+                use_uidplus: true,
             }),
             other => Err(Error::Input(format!(
                 "the account's adapter is {}, not imap",
@@ -716,6 +733,390 @@ impl Imap {
         })
     }
 
+    /// The drafts folder's name on the wire: the account's `drafts_folder`,
+    /// else the folder the server marks `\Drafts`.
+    async fn drafts_wire(&self, conn: &mut Conn) -> Result<String, Error> {
+        if let Some(f) = &self.drafts_folder {
+            return Ok(wire_name(f));
+        }
+        let names: Vec<async_imap::types::Name> = conn
+            .session
+            .list(Some(""), Some("*"))
+            .await
+            .map_err(|e| self.server(e))?
+            .try_collect()
+            .await
+            .map_err(|e| self.server(e))?;
+        names
+            .iter()
+            .find(|n| {
+                n.attributes()
+                    .iter()
+                    .any(|a| matches!(a, NameAttribute::Drafts))
+            })
+            .map(|n| n.name().to_string())
+            .ok_or_else(|| {
+                Error::Input(
+                    "no folder on this server is marked \\Drafts (SPECIAL-USE), so there is \
+                     nowhere known to save a draft: set drafts_folder for this account in its \
+                     configuration. Nothing was saved"
+                        .into(),
+                )
+            })
+    }
+
+    /// Open the drafts folder, read-only or read-write; its UIDVALIDITY.
+    async fn open_drafts(&self, conn: &mut Conn, wire: &str, write: bool) -> Result<u32, Error> {
+        let named = |m: String| {
+            let how = if self.drafts_folder.is_some() {
+                "the account's drafts_folder"
+            } else {
+                "the folder marked \\Drafts"
+            };
+            Error::Input(format!("{how} cannot be opened: {m}"))
+        };
+        if !write {
+            return self.examine(conn, wire).await.map_err(|e| match e {
+                Error::Input(m) => named(m),
+                e => e,
+            });
+        }
+        let mbox = conn.session.select(wire).await.map_err(|e| match e {
+            async_imap::error::Error::No(m) => named(format!(
+                "no folder {:?} to open: {}",
+                utf7::decode(wire),
+                self.scrub(m)
+            )),
+            e => self.server(e),
+        })?;
+        mbox.uid_validity
+            .ok_or_else(|| Error::Server("the server gives no UIDVALIDITY".into()))
+    }
+
+    /// A draft id, checked to name a message in the drafts folder.
+    fn in_drafts(&self, id: &MessageId, drafts: &str) -> Result<(), Error> {
+        if id.folder != drafts {
+            return Err(Error::Input(format!(
+                "this id names a message in {:?}, not in the drafts folder {:?}: only a draft \
+                 can be replaced",
+                utf7::decode(&id.folder),
+                utf7::decode(drafts)
+            )));
+        }
+        Ok(())
+    }
+
+    /// The version of the message at `id` in the folder open now, whose
+    /// UIDVALIDITY is `validity`; `None` when it is not there.
+    async fn version_in(
+        &self,
+        conn: &mut Conn,
+        id: &MessageId,
+        validity: u32,
+    ) -> Result<Option<String>, Error> {
+        if validity != id.uidvalidity {
+            return Ok(None);
+        }
+        let fetched = self.fetch(conn, &[id.uid], "(UID INTERNALDATE)").await?;
+        Ok(fetched.first().map(|f| {
+            let arrived = f
+                .internal_date()
+                .map(|d| d.to_rfc3339())
+                .unwrap_or_default();
+            format!("imap:{}:{}:{arrived}", id.uidvalidity, id.uid)
+        }))
+    }
+
+    async fn draft_version_in(&self, conn: &mut Conn, id: &MessageId) -> Result<String, Error> {
+        let drafts = self.drafts_wire(conn).await?;
+        self.in_drafts(id, &drafts)?;
+        let validity = self.open_drafts(conn, &drafts, false).await?;
+        self.version_in(conn, id, validity)
+            .await?
+            .ok_or_else(|| gone(id))
+    }
+
+    /// The UIDs in the folder open now whose Message-ID is `message_id`.
+    async fn find_message_id(&self, conn: &mut Conn, message_id: &str) -> Result<Vec<u32>, Error> {
+        let mut uids: Vec<u32> = conn
+            .session
+            .uid_search(format!("HEADER Message-ID \"<{message_id}>\""))
+            .await
+            .map_err(|e| self.server(e))?
+            .into_iter()
+            .collect();
+        uids.sort_unstable();
+        Ok(uids)
+    }
+
+    /// `APPEND` `raw` to `wire` as a read draft, written beneath async-imap
+    /// so the APPENDUID in its answer is read: `(UIDVALIDITY, UID)` when the
+    /// server gives it.
+    async fn append(
+        &self,
+        conn: &mut Conn,
+        wire: &str,
+        raw: &[u8],
+    ) -> Result<Option<(u32, u32)>, Error> {
+        let plus = conn.caps.contains("LITERAL+");
+        let command = format!(
+            "APPEND {} (\\Seen \\Draft) {{{}{}}}",
+            quoted(wire),
+            raw.len(),
+            if plus { "+" } else { "" }
+        );
+        let tag = conn
+            .session
+            .run_command(&command)
+            .await
+            .map_err(|e| self.server(e))?;
+        let refused = |info: Option<&str>| {
+            Error::Server(format!(
+                "APPEND to {:?} refused: {}",
+                utf7::decode(wire),
+                self.scrub(info.unwrap_or_default())
+            ))
+        };
+        if !plus {
+            loop {
+                let res = conn
+                    .session
+                    .read_response()
+                    .await
+                    .map_err(|e| self.server(e))?
+                    .ok_or_else(|| Error::Server("connection lost during APPEND".into()))?;
+                match res.parsed() {
+                    Response::Continue { .. } => break,
+                    Response::Done {
+                        tag: t, outcome, ..
+                    } if t.0 == tag.0 => {
+                        return Err(refused(outcome.information.as_deref()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let stream = conn.session.get_mut();
+        stream.write_all(raw).await.map_err(|e| self.server(e))?;
+        stream
+            .write_all(b"\r\n")
+            .await
+            .map_err(|e| self.server(e))?;
+        stream.flush().await.map_err(|e| self.server(e))?;
+        loop {
+            let res = conn
+                .session
+                .read_response()
+                .await
+                .map_err(|e| self.server(e))?
+                .ok_or_else(|| Error::Server("connection lost during APPEND".into()))?;
+            if let Response::Done {
+                tag: t,
+                status,
+                outcome,
+            } = res.parsed()
+                && t.0 == tag.0
+            {
+                if *status != Status::Ok {
+                    return Err(refused(outcome.information.as_deref()));
+                }
+                return Ok(match &outcome.code {
+                    Some(ResponseCode::AppendUid(validity, uids)) => match uids.as_slice() {
+                        [UidSetMember::Uid(uid)] => Some((*validity, *uid)),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+            }
+        }
+    }
+
+    /// Remove exactly the message `uid` from the folder open now.
+    async fn remove(&self, conn: &mut Conn, uid: u32) -> Result<(), Error> {
+        let _: Vec<Fetch> = conn
+            .session
+            .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
+            .await
+            .map_err(|e| self.server(e))?
+            .try_collect()
+            .await
+            .map_err(|e| self.server(e))?;
+        let _: Vec<u32> = conn
+            .session
+            .uid_expunge(uid.to_string())
+            .await
+            .map_err(|e| self.server(e))?
+            .try_collect()
+            .await
+            .map_err(|e| self.server(e))?;
+        Ok(())
+    }
+
+    async fn save_in(
+        &self,
+        conn: &mut Conn,
+        draft: &Draft,
+        expected: Option<&str>,
+    ) -> Result<Saved, Error> {
+        let to = compose::addresses(&draft.to).map_err(Error::Input)?;
+        let cc = compose::addresses(&draft.cc).map_err(Error::Input)?;
+        compose::check_subject(&draft.subject).map_err(Error::Input)?;
+        let replace = draft
+            .replace
+            .as_deref()
+            .map(MessageId::parse)
+            .transpose()
+            .map_err(Error::Input)?;
+        let parent = draft
+            .in_reply_to
+            .as_deref()
+            .map(MessageId::parse)
+            .transpose()
+            .map_err(Error::Input)?;
+        let uidplus = self.use_uidplus && conn.caps.contains("UIDPLUS");
+        if replace.is_some() && !uidplus {
+            return Err(Error::Input(
+                "this server does not offer UIDPLUS, so the old draft could not be removed \
+                 without risking other messages marked deleted: nothing was saved. Save it as a \
+                 new draft (without replace) and remove the old one in a mail client"
+                    .into(),
+            ));
+        }
+        let drafts = self.drafts_wire(conn).await?;
+        if let Some(r) = &replace {
+            self.in_drafts(r, &drafts)?;
+        }
+
+        // What the draft answers: its Message-ID and References.
+        let (parent_id, parent_refs) = match &parent {
+            None => (None, Vec::new()),
+            Some(p) => {
+                self.examine_for(conn, p).await?;
+                let items = format!("(UID {HEADER_FIELDS})");
+                let f = self
+                    .fetch(conn, &[p.uid], &items)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| gone(p))?;
+                let h = message::headers(f.header().unwrap_or_default());
+                (h.message_id, h.references)
+            }
+        };
+
+        let validity = self.open_drafts(conn, &drafts, true).await?;
+        let from = self
+            .login
+            .field("USERNAME")
+            .ok()
+            .and_then(|u| compose::addresses(&[u.to_string()]).ok())
+            .filter(|a| a.len() == 1)
+            .map(|mut a| a.remove(0));
+        let domain = from
+            .as_ref()
+            .map_or(compose::NEUTRAL_DOMAIN, compose::Address::domain);
+        let message_id = compose::message_id(draft.key.as_deref(), domain);
+        let earlier = match &draft.key {
+            Some(_) => self.find_message_id(conn, &message_id).await?.pop(),
+            None => None,
+        };
+
+        let old = match &replace {
+            None => None,
+            Some(r) => {
+                let now = self.version_in(conn, r, validity).await?;
+                match (now, expected, earlier) {
+                    // An earlier attempt saved this draft and removed the
+                    // old one: done already.
+                    (None, _, Some(_)) => None,
+                    (None, Some(_), None) => {
+                        return Err(Error::Stale(
+                            "the draft this one replaces was changed or removed since the card \
+                             was shown: nothing was saved"
+                                .into(),
+                        ));
+                    }
+                    (None, None, None) => return Err(gone(r)),
+                    (Some(v), Some(e), _) if v != e => {
+                        return Err(Error::Stale(
+                            "the draft this one replaces changed since the card was shown: \
+                             nothing was saved"
+                                .into(),
+                        ));
+                    }
+                    (Some(_), _, _) => Some(r.uid),
+                }
+            }
+        };
+
+        let (uid, method) = match earlier {
+            Some(uid) => (
+                uid,
+                "found: an earlier save of this same approved call already holds it".to_string(),
+            ),
+            None => {
+                let raw = Compose {
+                    from: from.as_ref(),
+                    to: &to,
+                    cc: &cc,
+                    subject: &draft.subject,
+                    body: &draft.body,
+                    message_id: &message_id,
+                    in_reply_to: parent_id.as_deref(),
+                    parent_references: &parent_refs,
+                    date: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64),
+                }
+                .build();
+                let appended = self.append(conn, &drafts, &raw).await?;
+                match appended.filter(|(v, _)| uidplus && *v == validity) {
+                    Some((_, uid)) => (uid, "IMAP APPEND; its id from APPENDUID".to_string()),
+                    None => {
+                        conn.session.noop().await.map_err(|e| self.server(e))?;
+                        let uid = self
+                            .find_message_id(conn, &message_id)
+                            .await?
+                            .pop()
+                            .ok_or_else(|| {
+                                Error::Server(format!(
+                                    "the draft was appended, but the server does not say where: \
+                                     look for Message-ID <{message_id}> in {:?}",
+                                    utf7::decode(&drafts)
+                                ))
+                            })?;
+                        (
+                            uid,
+                            "IMAP APPEND; its id found by its Message-ID (no APPENDUID)"
+                                .to_string(),
+                        )
+                    }
+                }
+            }
+        };
+        if let Some(old) = old {
+            self.remove(conn, old).await?;
+        }
+        Ok(Saved {
+            id: MessageId {
+                folder: drafts.clone(),
+                uidvalidity: validity,
+                uid,
+            }
+            .mint(),
+            folder: utf7::decode(&drafts),
+            message_id,
+            replaced: draft.replace.clone(),
+            threaded: parent_id.as_deref().is_some_and(compose::writable_id),
+            already_saved: earlier.is_some(),
+            method: if old.is_some() {
+                format!("{method}; the old draft removed with UID STORE and UID EXPUNGE")
+            } else {
+                method
+            },
+        })
+    }
+
     /// `op` within [`CALL_TIMEOUT`].
     async fn timed<T>(
         &self,
@@ -751,6 +1152,11 @@ fn too_large(header: &[u8], size: u32) -> (message::Headers, Body, Vec<Attachmen
         },
         Vec::new(),
     )
+}
+
+/// `s` as an IMAP quoted string.
+fn quoted(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn gone(id: &MessageId) -> Error {
@@ -923,6 +1329,27 @@ impl Adapter for Imap {
         })
         .await
     }
+
+    async fn draft_version(&self, id: &str) -> Result<String, Error> {
+        let id = MessageId::parse(id).map_err(Error::Input)?;
+        self.timed(async {
+            let mut conn = self.open().await?;
+            let out = self.draft_version_in(&mut conn, &id).await;
+            self.close(conn).await;
+            out
+        })
+        .await
+    }
+
+    async fn save_draft(&self, draft: &Draft, expected: Option<&str>) -> Result<Saved, Error> {
+        self.timed(async {
+            let mut conn = self.open().await?;
+            let out = self.save_in(&mut conn, draft, expected).await;
+            self.close(conn).await;
+            out
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -966,6 +1393,7 @@ mod tests {
                 port: 993,
                 tls: Tls::Implicit,
                 tls_trust: TlsTrust::System,
+                drafts_folder: None,
             },
             Login::new(HashMap::from([
                 ("USERNAME".to_string(), "me@example.com".to_string()),
@@ -976,6 +1404,12 @@ mod tests {
         let said = imap.scrub("LOGIN me@example.com s3cret-pass failed");
         assert_eq!(said, "LOGIN me@example.com [redacted] failed");
         assert!(imap.scrub("x".repeat(1000)).len() < 310);
+    }
+
+    #[test]
+    fn folder_names_are_quoted_for_the_wire() {
+        assert_eq!(quoted("Drafts"), "\"Drafts\"");
+        assert_eq!(quoted("a\"b\\c"), "\"a\\\"b\\\\c\"");
     }
 
     #[test]
