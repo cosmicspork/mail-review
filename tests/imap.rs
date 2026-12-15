@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use async_imap::Session;
 use async_imap::types::Flag;
 use futures_util::TryStreamExt;
-use mail_review::adapter::{Adapter, Error, Login, Search};
+use mail_review::adapter::{Adapter, Draft, Error, Login, Search};
 use mail_review::config::{Account, Tls, TlsTrust};
 use mail_review::imap::Imap;
 use mail_review::imap::id::MessageId;
@@ -94,6 +94,7 @@ impl Server {
             port,
             tls,
             tls_trust: trust,
+            drafts_folder: None,
         }
     }
 
@@ -105,11 +106,19 @@ impl Server {
     }
 
     fn imap(&self, user: &str) -> Imap {
-        Imap::new(
-            &self.account(Tls::Implicit, TlsTrust::Pem(self.ca.clone())),
-            self.login(user, &self.password),
-        )
-        .unwrap()
+        self.imap_with(user, None)
+    }
+
+    /// An adapter whose account saves drafts in `drafts_folder`.
+    fn imap_with(&self, user: &str, drafts_folder: Option<&str>) -> Imap {
+        let mut account = self.account(Tls::Implicit, TlsTrust::Pem(self.ca.clone()));
+        if let Account::Imap {
+            drafts_folder: f, ..
+        } = &mut account
+        {
+            *f = drafts_folder.map(str::to_string);
+        }
+        Imap::new(&account, self.login(user, &self.password)).unwrap()
     }
 
     /// A read-write session of the test's own, for seeding and checking.
@@ -816,4 +825,497 @@ async fn tools_and_the_cli_answer_in_json() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("MAIL_REVIEW_TEST_USERNAME"), "{err}");
+}
+
+/// A `Drafts` folder the server marks `\Drafts` (RFC 6154 CREATE-SPECIAL-USE).
+async fn create_drafts(srv: &Server, user: &str) {
+    let mut s = srv.session(user).await;
+    s.run_command_and_check_ok("CREATE Drafts (USE (\\Drafts))")
+        .await
+        .unwrap();
+    s.logout().await.unwrap();
+}
+
+/// Each message in `folder`: its UID and flags, oldest first.
+async fn contents(srv: &Server, user: &str, folder: &str) -> Vec<(u32, Vec<String>)> {
+    let mut s = srv.session(user).await;
+    let mbox = s.examine(folder).await.unwrap();
+    let mut out: Vec<(u32, Vec<String>)> = if mbox.exists == 0 {
+        Vec::new()
+    } else {
+        s.uid_fetch("1:*", "(UID FLAGS)")
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let flags = f
+                    .flags()
+                    .filter(|f| !matches!(f, Flag::Recent))
+                    .map(|f| format!("{f:?}"))
+                    .collect();
+                (f.uid.unwrap(), flags)
+            })
+            .collect()
+    };
+    out.sort();
+    s.logout().await.unwrap();
+    out
+}
+
+/// The raw message `id` names, fetched over the test's own connection.
+async fn raw(srv: &Server, user: &str, id: &str) -> Vec<u8> {
+    let id = MessageId::parse(id).unwrap();
+    let mut s = srv.session(user).await;
+    s.examine(&id.folder).await.unwrap();
+    let fetched: Vec<_> = s
+        .uid_fetch(id.uid.to_string(), "BODY.PEEK[]")
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let body = fetched[0].body().unwrap().to_vec();
+    s.logout().await.unwrap();
+    body
+}
+
+/// Stand in for a person editing the draft `id` in a mail client, which
+/// saves a new message and removes the old one.
+async fn edit_by_hand(srv: &Server, user: &str, id: &str) {
+    let id = MessageId::parse(id).unwrap();
+    let mut s = srv.session(user).await;
+    s.append(
+        &id.folder,
+        Some("(\\Draft \\Seen)"),
+        None,
+        mail(&[("Subject", "Edited by hand")], "Changed.\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    s.select(&id.folder).await.unwrap();
+    let _: Vec<_> = s
+        .uid_store(id.uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let _: Vec<_> = s
+        .uid_expunge(id.uid.to_string())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    s.logout().await.unwrap();
+}
+
+fn hello() -> Draft {
+    Draft {
+        to: vec!["Ada Lovelace <ada@example.com>".into()],
+        cc: vec!["bob@example.com".into()],
+        subject: "Élan: next steps".into(),
+        body: "Hello Ada,\nshall we meet on Monday?\n".into(),
+        ..Draft::default()
+    }
+}
+
+fn names(flags: &[String]) -> Vec<&str> {
+    flags.iter().map(String::as_str).collect()
+}
+
+#[tokio::test]
+async fn a_new_draft_lands_in_drafts_marked_a_draft_and_reads_back() {
+    let Some(srv) = server() else { return };
+    let user = user("draftnew");
+    seed(&srv, &user).await;
+    create_drafts(&srv, &user).await;
+    let imap = srv.imap(&user);
+
+    let saved = imap
+        .save_draft(
+            &Draft {
+                key: Some("apv-new".into()),
+                ..hello()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.folder, "Drafts");
+    assert!(!saved.already_saved);
+    assert!(saved.method.contains("APPENDUID"), "{}", saved.method);
+    assert_eq!(saved.replaced, None);
+    assert!(!saved.threaded);
+    // The login is no address, so the Message-ID is on the neutral domain.
+    assert!(
+        saved.message_id.ends_with("@mail-review.invalid"),
+        "{}",
+        saved.message_id
+    );
+
+    let drafts = contents(&srv, &user, "Drafts").await;
+    assert_eq!(drafts.len(), 1);
+    // Dovecot may add keywords of its own ($HasNoAttachment).
+    let flags = names(&drafts[0].1);
+    assert!(
+        flags.contains(&"Draft") && flags.contains(&"Seen"),
+        "{flags:?}"
+    );
+
+    let m = imap.read(&saved.id).await.unwrap();
+    assert_eq!(m.folder, "Drafts");
+    assert_eq!(m.subject.as_deref(), Some("Élan: next steps"));
+    assert_eq!(m.to, ["Ada Lovelace <ada@example.com>"]);
+    assert_eq!(m.cc, ["bob@example.com"]);
+    assert_eq!(m.body.text, "Hello Ada,\nshall we meet on Monday?");
+    assert_eq!(m.message_id.as_deref(), Some(saved.message_id.as_str()));
+    assert!(m.in_reply_to.is_none());
+
+    let bytes = raw(&srv, &user, &saved.id).await;
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert!(!text.contains("\nBcc") && !text.starts_with("Bcc"));
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'\n' {
+            assert_eq!(bytes[i - 1], b'\r', "bare LF at {i}");
+        }
+    }
+
+    // The same key again finds the draft rather than saving a second.
+    let again = imap
+        .save_draft(
+            &Draft {
+                key: Some("apv-new".into()),
+                ..hello()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(again.already_saved);
+    assert_eq!(again.id, saved.id);
+    assert_eq!(contents(&srv, &user, "Drafts").await.len(), 1);
+
+    // Nothing else changed: the inbox is as seeded.
+    assert_eq!(contents(&srv, &user, "INBOX").await.len(), 6);
+}
+
+#[tokio::test]
+async fn a_reply_is_threaded_under_the_message_it_answers() {
+    let Some(srv) = server() else { return };
+    let user = user("draftreply");
+    seed(&srv, &user).await;
+    create_drafts(&srv, &user).await;
+    let imap = srv.imap(&user);
+    let page = imap
+        .search(&Search {
+            subject: Some("kickoff".into()),
+            ..q()
+        })
+        .await
+        .unwrap();
+    // Newest first: the third message is the reply to the second.
+    let middle = &page.messages[1];
+    let parent = imap.read(&middle.id).await.unwrap();
+    assert_eq!(parent.message_id.as_deref(), Some("kickoff-2@example.com"));
+
+    let saved = imap
+        .save_draft(
+            &Draft {
+                subject: "Re: Project kickoff".into(),
+                in_reply_to: Some(middle.id.clone()),
+                ..hello()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(saved.threaded);
+    let m = imap.read(&saved.id).await.unwrap();
+    assert_eq!(m.in_reply_to.as_deref(), Some("kickoff-2@example.com"));
+    let (h, _, _) = mail_review::message::parse(&raw(&srv, &user, &saved.id).await);
+    assert_eq!(h.in_reply_to, ["kickoff-2@example.com"]);
+    assert_eq!(
+        h.references,
+        ["kickoff-1@example.com", "kickoff-2@example.com"]
+    );
+    // The parent is still unread: answering it read it with PEEK only.
+    assert!(
+        !flags(&srv, &user, &middle.id)
+            .await
+            .contains(&"Seen".to_string())
+    );
+
+    // One that answers a message gone since is refused, saving nothing.
+    let gone = MessageId {
+        uid: 999,
+        ..MessageId::parse(&middle.id).unwrap()
+    }
+    .mint();
+    let e = imap
+        .save_draft(
+            &Draft {
+                in_reply_to: Some(gone),
+                ..hello()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Gone(_)), "{e}");
+    assert_eq!(contents(&srv, &user, "Drafts").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_replace_removes_exactly_the_old_draft() {
+    let Some(srv) = server() else { return };
+    let user = user("draftreplace");
+    create_drafts(&srv, &user).await;
+    let imap = srv.imap(&user);
+    let old = imap.save_draft(&hello(), None).await.unwrap();
+    // Two more drafts, one already marked deleted by another client: a
+    // plain EXPUNGE would take it too.
+    let mut s = srv.session(&user).await;
+    for flags in ["(\\Draft \\Deleted)", "(\\Draft)"] {
+        s.append(
+            "Drafts",
+            Some(flags),
+            None,
+            mail(&[("Subject", flags)], "Other.\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    }
+    s.logout().await.unwrap();
+    let before = contents(&srv, &user, "Drafts").await;
+    assert_eq!(before.len(), 3);
+
+    let version = imap.draft_version(&old.id).await.unwrap();
+    assert!(version.starts_with("imap:"), "{version}");
+    assert_eq!(imap.draft_version(&old.id).await.unwrap(), version);
+
+    let saved = imap
+        .save_draft(
+            &Draft {
+                subject: "Second thoughts".into(),
+                replace: Some(old.id.clone()),
+                ..hello()
+            },
+            Some(&version),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.replaced.as_deref(), Some(old.id.as_str()));
+    assert!(saved.method.contains("UID EXPUNGE"), "{}", saved.method);
+
+    let after = contents(&srv, &user, "Drafts").await;
+    let old_uid = MessageId::parse(&old.id).unwrap().uid;
+    let new_uid = MessageId::parse(&saved.id).unwrap().uid;
+    let mut want: Vec<(u32, Vec<String>)> = before
+        .into_iter()
+        .filter(|(uid, _)| *uid != old_uid)
+        .collect();
+    let new_flags = after.iter().find(|(u, _)| *u == new_uid).unwrap().1.clone();
+    want.push((new_uid, new_flags));
+    want.sort();
+    assert_eq!(after, want);
+    assert!(matches!(imap.read(&old.id).await, Err(Error::Gone(_))));
+    assert_eq!(
+        imap.read(&saved.id).await.unwrap().subject.as_deref(),
+        Some("Second thoughts")
+    );
+    // Gone now, the old draft has no version.
+    assert!(matches!(
+        imap.draft_version(&old.id).await,
+        Err(Error::Gone(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_replace_whose_draft_changed_since_its_card_is_stale() {
+    let Some(srv) = server() else { return };
+    let user = user("draftstale");
+    create_drafts(&srv, &user).await;
+    let imap = srv.imap(&user);
+    let old = imap.save_draft(&hello(), None).await.unwrap();
+    let version = imap.draft_version(&old.id).await.unwrap();
+
+    // The card was shown against another version of it.
+    let replace = Draft {
+        subject: "Second thoughts".into(),
+        replace: Some(old.id.clone()),
+        ..hello()
+    };
+    let e = imap
+        .save_draft(&replace, Some("imap:1:1:then"))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Stale(_)), "{e}");
+    assert_eq!(contents(&srv, &user, "Drafts").await.len(), 1);
+
+    // A person edits it in their mail client between the card and the save.
+    edit_by_hand(&srv, &user, &old.id).await;
+    let held = contents(&srv, &user, "Drafts").await;
+    assert_eq!(held.len(), 1);
+    let e = imap.save_draft(&replace, Some(&version)).await.unwrap_err();
+    assert!(matches!(e, Error::Stale(_)), "{e}");
+    assert!(e.to_string().contains("nothing was saved"), "{e}");
+    // Their edit is untouched and nothing was added.
+    assert_eq!(contents(&srv, &user, "Drafts").await, held);
+
+    // Without a token, a draft that is gone is just gone.
+    let e = imap.save_draft(&replace, None).await.unwrap_err();
+    assert!(matches!(e, Error::Gone(_)), "{e}");
+    assert_eq!(contents(&srv, &user, "Drafts").await, held);
+}
+
+#[tokio::test]
+async fn the_drafts_folder_is_found_named_or_missing() {
+    let Some(srv) = server() else { return };
+    let user = user("draftfolder");
+    seed(&srv, &user).await;
+
+    // Nothing marked \Drafts and none named: refused, nothing saved.
+    let e = srv
+        .imap(&user)
+        .save_draft(&hello(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, Error::Input(ref m) if m.contains("drafts_folder")),
+        "{e}"
+    );
+    for folder in ["INBOX", "Archive", "Entw&APw-rfe"] {
+        let n = contents(&srv, &user, folder).await.len();
+        assert_eq!(
+            n,
+            if folder == "INBOX" {
+                6
+            } else if folder == "Archive" {
+                2
+            } else {
+                1
+            }
+        );
+    }
+
+    // The account's drafts_folder, by its name as folders lists it.
+    let named = srv.imap_with(&user, Some("Entwürfe"));
+    let saved = named.save_draft(&hello(), None).await.unwrap();
+    assert_eq!(saved.folder, "Entwürfe");
+    assert_eq!(contents(&srv, &user, "Entw&APw-rfe").await.len(), 2);
+    assert!(named.draft_version(&saved.id).await.is_ok());
+
+    // Only a draft can be replaced: a message elsewhere is refused.
+    let inbox = named.search(&q()).await.unwrap().messages[0].id.clone();
+    let e = named
+        .save_draft(
+            &Draft {
+                replace: Some(inbox.clone()),
+                ..hello()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, Error::Input(ref m) if m.contains("only a draft")),
+        "{e}"
+    );
+    assert!(matches!(
+        named.draft_version(&inbox).await,
+        Err(Error::Input(_))
+    ));
+    assert_eq!(contents(&srv, &user, "INBOX").await.len(), 6);
+
+    // A drafts_folder that is not there is said to be.
+    let e = srv
+        .imap_with(&user, Some("Nowhere"))
+        .save_draft(&hello(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, Error::Input(ref m) if m.contains("drafts_folder cannot be opened")),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn without_uidplus_a_draft_is_found_by_its_message_id_and_a_replace_is_refused() {
+    let Some(srv) = server() else { return };
+    let user = user("draftnouidplus");
+    create_drafts(&srv, &user).await;
+    let mut imap = srv.imap(&user);
+    imap.use_uidplus = false;
+    let saved = imap.save_draft(&hello(), None).await.unwrap();
+    assert!(saved.method.contains("Message-ID"), "{}", saved.method);
+    assert_eq!(
+        imap.read(&saved.id).await.unwrap().subject.as_deref(),
+        Some("Élan: next steps")
+    );
+
+    let e = imap
+        .save_draft(
+            &Draft {
+                replace: Some(saved.id.clone()),
+                ..hello()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, Error::Input(ref m) if m.contains("UIDPLUS")),
+        "{e}"
+    );
+    assert_eq!(contents(&srv, &user, "Drafts").await.len(), 1);
+}
+
+#[tokio::test]
+async fn the_preview_shows_the_replaced_draft_and_its_token_saves_it() {
+    let Some(srv) = server() else { return };
+    let user = user("draftpreview");
+    seed(&srv, &user).await;
+    create_drafts(&srv, &user).await;
+    let imap = srv.imap(&user);
+    let old = imap.save_draft(&hello(), None).await.unwrap();
+    let parent = imap.search(&q()).await.unwrap().messages[1].id.clone();
+
+    let draft = tools::draft(&json!({
+        "to": ["ada@example.com"], "subject": "Second thoughts", "body": "Shorter.",
+        "replace": old.id, "in_reply_to": parent,
+    }))
+    .unwrap();
+    let p = tools::draft_preview(&imap, &draft).await.unwrap();
+    assert_eq!(p["previewable"], true);
+    let version = imap.draft_version(&old.id).await.unwrap();
+    assert_eq!(p["token"], tools::Token::mint(Some(&version)));
+    assert_eq!(
+        p["summary"],
+        "save draft \"Second thoughts\" to ada@example.com, replacing draft \"Élan: next steps\""
+    );
+    let changes = p["changes"].as_array().unwrap();
+    let field = |name: &str| changes.iter().find(|c| c["field"] == name).unwrap();
+    assert_eq!(field("to")["before"], "Ada Lovelace <ada@example.com>");
+    assert_eq!(field("to")["after"], "ada@example.com");
+    assert_eq!(field("cc")["before"], "bob@example.com");
+    assert_eq!(field("cc")["after"], "");
+    assert_eq!(field("subject")["before"], "Élan: next steps");
+    assert_eq!(
+        field("body")["before"],
+        "Hello Ada,\nshall we meet on Monday?"
+    );
+    assert_eq!(field("body")["after"], "Shorter.");
+    let body = p["body"].as_str().unwrap();
+    assert!(body.contains("**In reply to:** `Élan update`"), "{body}");
+    assert!(body.contains("**Replaces:**"), "{body}");
+
+    let token = tools::Token::read(p["token"].as_str(), &draft).unwrap();
+    let saved = tools::draft_save(&imap, &draft, &token).await.unwrap();
+    assert_eq!(saved["replaced"], old.id);
+    assert_eq!(saved["sent"], false);
+    assert_eq!(contents(&srv, &user, "Drafts").await.len(), 1);
 }

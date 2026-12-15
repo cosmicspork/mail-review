@@ -4,10 +4,11 @@
 //! afterwards: no cache, no credential, no connection.
 //!
 //! The IMAP adapter answers the reads (`status`, `folders`, `search`, `read`,
-//! `thread`). Saving a draft, and the proton-local-api adapter, are not
-//! written yet.
+//! `thread`) and saves drafts. The proton-local-api adapter is not written
+//! yet.
 
 pub mod adapter;
+pub mod compose;
 pub mod config;
 pub mod contract;
 pub mod imap;

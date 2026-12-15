@@ -1,6 +1,7 @@
 //! What every mail backend answers, in terms neither IMAP's folders and UIDs
 //! nor an HTTP API's labels and conversations leak into: folders, a paged
-//! search, one message, and the conversation it belongs to.
+//! search, one message, and the conversation it belongs to; and the one
+//! write, saving a draft.
 //!
 //! An adapter is made for one call, with the account's configuration and the
 //! login lent for that call, and keeps nothing once the call is answered.
@@ -71,6 +72,9 @@ pub enum Error {
     Login(String),
     /// The server refused or failed a command.
     Server(String),
+    /// What an approved write's card showed has changed since: nothing was
+    /// saved.
+    Stale(String),
 }
 
 impl fmt::Display for Error {
@@ -81,6 +85,7 @@ impl fmt::Display for Error {
             Error::Unreachable(m) => write!(f, "server unreachable: {m}"),
             Error::Login(m) => write!(f, "login failed: {m}"),
             Error::Server(m) => write!(f, "server error: {m}"),
+            Error::Stale(m) => write!(f, "stale: {m}"),
         }
     }
 }
@@ -253,6 +258,47 @@ pub struct Thread {
     pub omitted: usize,
 }
 
+/// A draft to save: plain text, never sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Draft {
+    /// Recipients, each `addr@domain` or `Name <addr@domain>`, checked.
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    /// Plain text, with any line endings.
+    pub body: String,
+    /// The id of the message this answers, as the reads gave it.
+    pub in_reply_to: Option<String>,
+    /// The id of a draft this one takes the place of, removed once this one
+    /// is saved.
+    pub replace: Option<String>,
+    /// What names this save, so that saving it again finds the draft the
+    /// first save made rather than making a second (under Tracon, the
+    /// approval it was allowed on).
+    pub key: Option<String>,
+}
+
+/// A draft saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Saved {
+    /// The new draft's id, as `read` takes it.
+    pub id: String,
+    /// The folder (IMAP) or label it was saved in.
+    pub folder: String,
+    /// Its Message-ID, without angle brackets.
+    pub message_id: String,
+    /// The id of the draft it replaced, now removed.
+    pub replaced: Option<String>,
+    /// Whether it carries In-Reply-To and References for the message it
+    /// answers (`false` when that message has no Message-ID).
+    pub threaded: bool,
+    /// Saved by an earlier attempt with the same key: nothing was saved
+    /// twice.
+    pub already_saved: bool,
+    /// How the backend saved it.
+    pub method: String,
+}
+
 /// Whether the server answers and takes the login, as `status` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Reach {
@@ -273,6 +319,21 @@ pub trait Adapter: Send + Sync {
     fn search(&self, query: &Search) -> impl Future<Output = Result<Page, Error>> + Send;
     fn read(&self, id: &str) -> impl Future<Output = Result<Message, Error>> + Send;
     fn thread(&self, id: &str) -> impl Future<Output = Result<Thread, Error>> + Send;
+
+    /// The version of the draft `id` names: a string that changes whenever
+    /// the draft does (IMAP: where it is and when it arrived; an HTTP API:
+    /// its last-modified time). Refused for a message that is not a draft.
+    fn draft_version(&self, id: &str) -> impl Future<Output = Result<String, Error>> + Send;
+
+    /// Save `draft`, replacing `draft.replace` when it names one. With
+    /// `expected`, the replaced draft must still be at that version (as
+    /// [`Adapter::draft_version`] gave it), or nothing is saved and the
+    /// answer is [`Error::Stale`].
+    fn save_draft(
+        &self,
+        draft: &Draft,
+        expected: Option<&str>,
+    ) -> impl Future<Output = Result<Saved, Error>> + Send;
 }
 
 #[cfg(test)]

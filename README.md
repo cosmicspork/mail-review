@@ -14,7 +14,7 @@ One binary, two modes:
 
 ## Status
 
-**Reads over IMAP.** `status`, `folders`, `search`, `read` and `thread` work against any IMAP server. `draft_save` answers that it is not implemented yet (a call without an approval is refused, as it will be once it works), and so does any tool on a proton-local-api account.
+**IMAP reads and drafts.** `status`, `folders`, `search`, `read`, `thread` and `draft_save` work against any IMAP server. Any tool on a proton-local-api account answers that the adapter is not implemented yet.
 
 ## Tools
 
@@ -37,6 +37,15 @@ What the reads promise:
 - **Bodies are text.** HTML is converted (links kept as numbered footnotes), and a body is cut at 64 KiB of text with a marker saying where. Attachments are listed by name, type and size and never fetched. A message over 64 MiB is read by its header only.
 - **Threads say how they were found.** With the server's `THREAD=REFERENCES` the conversation is the server's; without it, it is derived from the Message-ID, In-Reply-To and References fields. Either way it is looked for in the folder of the message asked about, and `method` says which. At most the 50 newest messages are returned; `omitted` counts the rest.
 
+What `draft_save` promises:
+
+- **It never sends.** There is no SMTP, and no other way to send, anywhere in mail-review. A draft is saved for a person to open, finish and send from their own mail client.
+- **Every call is a card.** The tool is consequential: the node asks the operator about every call, and refuses one without an approval. The card shows the recipients, subject and body field by field (and, for a replace, the old draft's values beside them), and the operator can edit any of the four before allowing it.
+- **Saved once.** The node records the outcome under the call's `operation_id`, so a repeat returns it rather than saving again. The plugin also mints the draft's Message-ID from the approval, and looks for it before appending, so the same approved call dispatched twice finds the draft it saved instead of making a second.
+- **Stale, not guessed.** For a replace, the card's token is the old draft's version (for IMAP, its folder's UIDVALIDITY, its UID and when it arrived). If the draft changed or went away since the card was shown, as when a person edited it in their mail client, nothing is saved and the call is refused as stale; call again for a fresh card. A new draft replaces nothing, so nothing it depends on can go stale; its token says only that.
+- **Plain text, To and Cc.** Bodies are `text/plain; charset=utf-8` (7bit when they can be, quoted-printable otherwise), non-ASCII names and subjects are RFC 2047 encoded, and there is no Bcc, HTML or attachment. `in_reply_to` threads the draft under that message with `In-Reply-To` and `References`.
+- **Over IMAP:** the draft is appended to the folder the server marks `\Drafts` (SPECIAL-USE), or the account's `drafts_folder`, flagged `\Draft` and `\Seen`. Its id comes from the server's APPENDUID, or else by searching for its Message-ID. A replace saves the new draft first, then removes exactly the old one with `UID STORE` and `UID EXPUNGE`; that needs UIDPLUS, so on a server without it a replace is refused rather than risk a plain `EXPUNGE` removing other messages marked deleted. Only a message in the drafts folder can be replaced.
+
 ## Configuration
 
 Under Tracon, the instance's `plugin.toml` names the accounts; standalone, `config.toml` does. Both hold the same shape, and neither holds a secret:
@@ -51,13 +60,14 @@ host = "imap.example.com"
 port = 993            # 993 for tls = "implicit", 143 for "starttls" unless given
 tls = "implicit"      # or "starttls"
 tls_trust = "system"  # or the absolute path of a PEM file to trust in place of the system roots
+drafts_folder = "Drafts"  # optional: where drafts are saved; the folder marked \Drafts unless given
 
 [accounts.other]
 adapter = "proton-local-api"
 base_url = "http://127.0.0.1:8080"
 ```
 
-The login comes with each call. Under Tracon a call naming `account = "A"` is lent the channel's `mail-A` binding (fields `USERNAME` and `PASSWORD` for IMAP, `TOKEN` for proton-local-api), or `mail` when it names none. An approved `draft_save` is also lent `mail-write-A` (or `mail-write`), which is never lent to anything else. So no account may be named `write` or `write-...`.
+The login comes with each call. Under Tracon a call naming `account = "A"` is lent the channel's `mail-A` binding (fields `USERNAME` and `PASSWORD` for IMAP, `TOKEN` for proton-local-api), or `mail` when it names none. An approved `draft_save` is also lent `mail-write-A` (or `mail-write`), which is never lent to anything else. So no account may be named `write` or `write-...`. An IMAP account saves drafts with its `mail-A` login, as the server takes one login for both; `mail-write-A` is for the proton-local-api adapter's write token, and IMAP neither needs nor reads it. When the IMAP login is an address, the draft's `From` is set to it and its Message-ID is minted on its domain (otherwise on `mail-review.invalid`, a reserved name).
 
 IMAP logs in with `AUTHENTICATE PLAIN` when the server offers it, else `LOGIN`, and only ever over TLS: implicit, or after STARTTLS. With `tls_trust` set to a PEM file, its certificates are the only ones trusted; there is no switch that skips verification.
 
@@ -74,7 +84,7 @@ mail-review read <id>
 mail-review thread <id>
 ```
 
-Each command answers in JSON. An account's login is read from `MAIL_REVIEW_<ACCOUNT>_USERNAME` and `MAIL_REVIEW_<ACCOUNT>_PASSWORD`, the account name upper-cased with anything but letters and digits as `_` (so `work-imap` reads `MAIL_REVIEW_WORK_IMAP_PASSWORD`). `--account` picks an account other than the default, and `--config` (or `MAIL_REVIEW_CONFIG`) another configuration file. Reading the login from the OS keyring may come later.
+Each command answers in JSON. The CLI only reads: saving a draft is done through `serve`, where the node's card is the review step. An account's login is read from `MAIL_REVIEW_<ACCOUNT>_USERNAME` and `MAIL_REVIEW_<ACCOUNT>_PASSWORD`, the account name upper-cased with anything but letters and digits as `_` (so `work-imap` reads `MAIL_REVIEW_WORK_IMAP_PASSWORD`). `--account` picks an account other than the default, and `--config` (or `MAIL_REVIEW_CONFIG`) another configuration file. Reading the login from the OS keyring may come later.
 
 ## Development
 
