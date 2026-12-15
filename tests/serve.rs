@@ -268,39 +268,104 @@ async fn a_write_without_an_approval_is_refused_and_with_one_is_not_implemented(
     assert!(said.as_str().unwrap().contains("not implemented"), "{said}");
 }
 
+/// An IMAP account on a local port nothing listens on, so no test reaches
+/// out of the machine.
+const CLOSED: &str = "[accounts.work]\nadapter = \"imap\"\nhost = \"127.0.0.1\"\nport = 9\n\n\
+                      [accounts.proton]\nadapter = \"proton-local-api\"\n\
+                      base_url = \"http://127.0.0.1:9\"\n";
+
+fn configure(dir: &Path, text: &str) {
+    std::fs::create_dir_all(dir.join("d")).unwrap();
+    std::fs::write(dir.join("d/plugin.toml"), text).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn the_reads_say_they_are_not_implemented() {
+async fn reads_need_an_account_a_login_and_a_server() {
     let dir = tempfile::tempdir().unwrap();
     let mut plugin = Plugin::start(dir.path()).await;
-    for (tool, args) in [
+    let reads = [
         ("folders", json!({ "account": "work" })),
         ("search", json!({ "account": "work", "subject": "invoice" })),
         ("read", json!({ "account": "work", "id": "m-1" })),
         ("thread", json!({ "account": "work", "id": "m-1" })),
-    ] {
+    ];
+    let said = |v: &Value| {
+        let (is_error, said) = text(v);
+        assert!(is_error, "{v}");
+        said.as_str().unwrap().to_string()
+    };
+
+    for (tool, args) in &reads {
         let v = plugin
-            .call(tool, args.clone(), Some(signed(tool, &args, None, lent())))
+            .call(tool, args.clone(), Some(signed(tool, args, None, lent())))
             .await;
-        let (is_error, said) = text(&v);
-        assert!(is_error, "{tool}: {v}");
         assert!(
-            said.as_str()
-                .unwrap()
-                .starts_with(&format!("{tool} is not implemented")),
-            "{said}"
+            said(&v).contains("\"work\" is not configured"),
+            "{tool}: {v}"
         );
     }
+
+    configure(dir.path(), CLOSED);
+    for (tool, args) in &reads {
+        let v = plugin
+            .call(
+                tool,
+                args.clone(),
+                Some(signed(tool, args, None, json!({}))),
+            )
+            .await;
+        assert!(said(&v).contains("lent no mail-work login"), "{tool}: {v}");
+    }
+
+    let args = json!({ "account": "work" });
+    let v = plugin
+        .call(
+            "folders",
+            args.clone(),
+            Some(signed("folders", &args, None, lent())),
+        )
+        .await;
+    assert!(said(&v).starts_with("server unreachable"), "{v}");
+    assert!(!v.to_string().contains("not-a-real-password"));
+
+    // An id this account never gave is refused before any connection.
+    let args = json!({ "account": "work", "id": "m-1" });
+    let v = plugin
+        .call(
+            "read",
+            args.clone(),
+            Some(signed("read", &args, None, lent())),
+        )
+        .await;
+    assert!(said(&v).contains("not a message id"), "{v}");
+
+    let args = json!({ "account": "work", "query": "x" });
+    let v = plugin
+        .call(
+            "search",
+            args.clone(),
+            Some(signed("search", &args, None, lent())),
+        )
+        .await;
+    assert!(said(&v).contains("no argument named query"), "{v}");
+
+    let args = json!({ "account": "proton" });
+    let mut proton = lent();
+    proton["mail-proton"] = json!({ "TOKEN": "t" });
+    let v = plugin
+        .call(
+            "folders",
+            args.clone(),
+            Some(signed("folders", &args, None, proton)),
+        )
+        .await;
+    assert!(said(&v).contains("not implemented yet"), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn status_shows_the_configured_account_and_what_was_lent_but_no_secret() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("d")).unwrap();
-    std::fs::write(
-        dir.path().join("d/plugin.toml"),
-        "[accounts.work]\nadapter = \"imap\"\nhost = \"imap.example.com\"\n",
-    )
-    .unwrap();
+    configure(dir.path(), CLOSED);
     let mut plugin = Plugin::start(dir.path()).await;
 
     let args = json!({ "account": "work" });
@@ -318,7 +383,11 @@ async fn status_shows_the_configured_account_and_what_was_lent_but_no_secret() {
     assert_eq!(s["lent"], true);
     assert_eq!(s["lent_fields"], json!(["PASSWORD", "USERNAME"]));
     assert_eq!(s["config"]["adapter"], "imap");
-    assert_eq!(s["config"]["port"], 993);
+    assert_eq!(s["config"]["port"], 9);
+    // A server that is down is reported, not an error.
+    assert_eq!(s["server"]["checked"], true, "{s}");
+    assert_eq!(s["server"]["reachable"], false, "{s}");
+    assert_eq!(s["server"]["login"], "not tried", "{s}");
     assert!(!v.to_string().contains("not-a-real-password"));
 
     // No account named and no default: the call is answered, saying so.
@@ -393,4 +462,64 @@ async fn serve_refuses_to_start_without_the_contract_variables() {
         );
         assert!(!socket.exists());
     }
+}
+
+/// Against a real server, only when one is given (see tests/imap.rs): the
+/// login lent with the call is the one used.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_over_serve_uses_the_login_lent_with_it() {
+    let Ok(at) = std::env::var("MAIL_REVIEW_IMAP_TEST") else {
+        return;
+    };
+    let (host, port) = at.rsplit_once(':').unwrap();
+    let ca = std::env::var("MAIL_REVIEW_IMAP_TEST_CA").unwrap();
+    let password = std::env::var("MAIL_REVIEW_IMAP_TEST_PASSWORD").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    configure(
+        dir.path(),
+        &format!(
+            "[accounts.work]\nadapter = \"imap\"\nhost = \"{host}\"\nport = {port}\n\
+             tls_trust = \"{ca}\"\n"
+        ),
+    );
+    let mut plugin = Plugin::start(dir.path()).await;
+    let user = format!("serve-{}-{}", std::process::id(), now_ms());
+    let good = json!({ "mail-work": { "USERNAME": user, "PASSWORD": password } });
+    let bad = json!({ "mail-work": { "USERNAME": user, "PASSWORD": "wrong-password" } });
+
+    let args = json!({ "account": "work" });
+    let v = plugin
+        .call(
+            "status",
+            args.clone(),
+            Some(signed("status", &args, None, good.clone())),
+        )
+        .await;
+    let (is_error, s) = text(&v);
+    assert!(!is_error, "{v}");
+    assert_eq!(s["server"]["login"], "ok", "{s}");
+    assert!(!v.to_string().contains(&password));
+
+    let v = plugin
+        .call(
+            "folders",
+            args.clone(),
+            Some(signed("folders", &args, None, good)),
+        )
+        .await;
+    let (is_error, f) = text(&v);
+    assert!(!is_error, "{v}");
+    assert_eq!(f["folders"][0]["name"], "INBOX", "{f}");
+
+    let v = plugin
+        .call(
+            "folders",
+            args.clone(),
+            Some(signed("folders", &args, None, bad)),
+        )
+        .await;
+    let (is_error, said) = text(&v);
+    assert!(is_error, "{v}");
+    assert!(said.as_str().unwrap().starts_with("login failed"), "{said}");
+    assert!(!v.to_string().contains("wrong-password"));
 }

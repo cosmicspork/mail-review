@@ -20,8 +20,9 @@
 //! base_url = "http://127.0.0.1:8080"
 //! ```
 //!
-//! No secret is kept here: the login comes with each call, lent by the node
-//! (or, standalone, from the credential store, once that is written).
+//! No secret is kept here: under Tracon the login comes with each call, lent
+//! by the node; standalone, the CLI reads it from the environment (see
+//! [`login_env`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,28 @@ pub const READ_CREDENTIAL: &str = "mail";
 /// The binding an approved write saves with: `mail-write`, or
 /// `mail-write-<account>`. Lent only to a call allowed on a card.
 pub const WRITE_CREDENTIAL: &str = "mail-write";
+
+/// The login fields an adapter may use: `USERNAME` and `PASSWORD` for IMAP,
+/// `TOKEN` for proton-local-api.
+pub const LOGIN_FIELDS: [&str; 3] = ["USERNAME", "PASSWORD", "TOKEN"];
+
+/// The environment variable the standalone CLI reads `field` of `account`'s
+/// login from: `MAIL_REVIEW_<ACCOUNT>_<FIELD>`, the account name upper-cased
+/// with anything but letters and digits as `_` (so `work-imap` is
+/// `MAIL_REVIEW_WORK_IMAP_PASSWORD`).
+pub fn login_env(account: &str, field: &str) -> String {
+    let account: String = account
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("MAIL_REVIEW_{account}_{field}")
+}
 
 /// The binding of `credential` a call naming `account` is lent, as the
 /// node's `select = "account"` names it: the credential itself when the call
@@ -397,6 +420,18 @@ mod tests {
         assert_eq!(binding(READ_CREDENTIAL, None), "mail");
         assert_eq!(binding(READ_CREDENTIAL, Some("work")), "mail-work");
         assert_eq!(binding(WRITE_CREDENTIAL, Some("work")), "mail-write-work");
+    }
+
+    #[test]
+    fn standalone_logins_are_named_for_their_account() {
+        assert_eq!(
+            login_env("work-imap", "PASSWORD"),
+            "MAIL_REVIEW_WORK_IMAP_PASSWORD"
+        );
+        assert_eq!(
+            login_env("personal", "USERNAME"),
+            "MAIL_REVIEW_PERSONAL_USERNAME"
+        );
     }
 
     #[test]

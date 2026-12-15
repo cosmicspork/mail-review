@@ -9,8 +9,10 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
+use crate::adapter::Login;
 use crate::config::{self, Config};
 use crate::contract::{self, CallId, Caller, ContractEnv, NonceCache};
+use crate::tools;
 
 /// The newest protocol revision this server speaks, and the one it answers
 /// with when a client asks for one it does not know.
@@ -176,7 +178,8 @@ pub fn definitions() -> Vec<Value> {
             "name": "search",
             "description": format!(
                 "Search one folder, newest first. One row per message: id, thread_id, date, \
-                 from, to, subject, unread, has_attachments. Read one in full with read, or \
+                 from, to, subject, unread, has_attachments; with total, the number that \
+                 match, and next_cursor while more remain. Read one in full with read, or \
                  its conversation with thread. Searching marks nothing read. {UNTRUSTED}"
             ),
             "inputSchema": { "type": "object", "properties": {
@@ -189,6 +192,9 @@ pub fn definitions() -> Vec<Value> {
                 "before": string("Received before this date, YYYY-MM-DD."),
                 "unread": { "type": "boolean", "description": "Only unread messages." },
                 "limit": { "type": "integer", "description": "At most 50, 20 unless you say." },
+                "cursor": string("The next_cursor a page gave, to read on from there; the \
+                                  other arguments must be the ones that page was searched \
+                                  with."),
             } },
             "annotations": read,
         }),
@@ -299,11 +305,9 @@ pub struct Plugin {
     pub node_socket: Option<PathBuf>,
 }
 
-/// What a tool the adapters will answer says until they exist.
+/// What a tool not written yet says.
 fn not_implemented(name: &str) -> String {
-    format!(
-        "{name} is not implemented yet: this build has no mail adapter, so nothing was read or saved"
-    )
+    format!("{name} is not implemented yet: nothing was read or saved")
 }
 
 impl Plugin {
@@ -331,11 +335,12 @@ impl Plugin {
         })
     }
 
-    /// What `status` can say without an adapter: the account as configured
-    /// and which login the call was lent for it, by name and field names.
-    fn status(&self, account: Option<&str>, caller: &Caller) -> Value {
+    /// The account as configured, which login the call was lent for it (by
+    /// name and field names), and whether the server answers and takes it.
+    async fn status(&self, account: Option<&str>, caller: &Caller) -> Value {
         let credential = config::binding(config::READ_CREDENTIAL, account);
-        let lent = caller.credentials.get(&credential).map(|fields| {
+        let fields = caller.credentials.get(&credential);
+        let lent = fields.map(|fields| {
             let mut names: Vec<&String> = fields.keys().collect();
             names.sort();
             names
@@ -346,23 +351,53 @@ impl Plugin {
             "credential": credential,
             "lent": lent.is_some(),
             "lent_fields": lent,
-            "server": "not checked: this build has no mail adapter",
         });
-        let found = Config::load(&config::plugin_file(&self.data)).and_then(|c| {
-            c.account(account)
-                .map(|(n, a)| (n.to_string(), a.describe()))
-        });
+        let found = Config::load(&config::plugin_file(&self.data))
+            .and_then(|c| c.account(account).map(|(n, a)| (n.to_string(), a.clone())));
         match found {
-            Ok((name, describe)) => {
+            Ok((name, configured)) => {
                 answer["account"] = json!(name);
-                answer["config"] = describe;
+                answer["config"] = configured.describe();
+                let login = fields.map(|f| Login::new(f.clone()));
+                answer["server"] = tools::server_status(&configured, login).await;
             }
             Err(e) => {
                 answer["account"] = json!(account);
                 answer["config_error"] = json!(e);
+                answer["server"] = json!({ "checked": false, "error": "no account to check" });
             }
         }
         answer
+    }
+
+    /// One of the reads an adapter answers, with the login lent for it.
+    async fn read(
+        &self,
+        name: &str,
+        account: Option<&str>,
+        args: &Value,
+        caller: &Caller,
+    ) -> Value {
+        let configured = match Config::load(&config::plugin_file(&self.data))
+            .and_then(|c| c.account(account).map(|(_, a)| a.clone()))
+        {
+            Ok(a) => a,
+            Err(e) => return tool_error(&e),
+        };
+        let credential = config::binding(config::READ_CREDENTIAL, account);
+        let Some(fields) = caller.credentials.get(&credential) else {
+            return tool_error(&format!(
+                "the channel lent no {credential} login for this call, so nothing was read"
+            ));
+        };
+        let answer = match tools::backend(&configured, Login::new(fields.clone())) {
+            Ok(backend) => backend.call(name, args).await,
+            Err(e) => Err(e),
+        };
+        match answer {
+            Ok(v) => tool_ok(&v),
+            Err(e) => tool_error(&e.to_string()),
+        }
     }
 }
 
@@ -379,12 +414,14 @@ impl Host for Plugin {
     ) -> Result<Value, RpcError> {
         let caller = self.verify(name, arguments, meta, is_write(name))?;
         let empty = json!({});
-        let (account, _args) = match take_account(arguments.unwrap_or(&empty)) {
+        let (account, args) = match take_account(arguments.unwrap_or(&empty)) {
             Ok(taken) => taken,
             Err(e) => return Ok(tool_error(&e)),
         };
+        let account = account.as_deref();
         Ok(match name {
-            "status" => tool_ok(&self.status(account.as_deref(), &caller)),
+            "status" => tool_ok(&self.status(account, &caller).await),
+            n if tools::ADAPTER_READS.contains(&n) => self.read(n, account, &args, &caller).await,
             _ => tool_error(&not_implemented(name)),
         })
     }
