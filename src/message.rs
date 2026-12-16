@@ -181,14 +181,40 @@ pub(crate) fn text_body(text: &str, source: &'static str) -> Body {
     }
 }
 
-/// HTML as plain text, link targets kept as numbered footnotes.
+/// HTML as plain text, link targets kept as numbered footnotes. Tables are
+/// read a cell at a time with no borders: most mail uses them for layout,
+/// and drawn as tables they come out as rules and padding around the text.
 pub fn html_to_text(html: &str) -> String {
     let html = &html[..floor_char_boundary(html, HTML_INPUT_CAP)];
-    html2text::config::plain()
+    let text = html2text::config::plain()
+        .raw_mode(true)
         .string_from_read(html.as_bytes(), HTML_WIDTH)
         // html2text fails only on a reader's error, which a byte slice never
         // gives; fall back to the simpler converter rather than lose the body.
-        .unwrap_or_else(|_| mail_parser::html_to_text(html))
+        .unwrap_or_else(|_| mail_parser::html_to_text(html));
+    tidy(&text)
+}
+
+/// `text` with trailing whitespace cut from every line, each run of blank
+/// lines made one, and no blank lines at either end. Spacer cells come out
+/// of html2text as lines of non-breaking spaces, which this also removes.
+fn tidy(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut blank_run = false;
+    for line in text.lines().map(str::trim_end) {
+        if line.is_empty() {
+            blank_run = !out.is_empty();
+            continue;
+        }
+        if blank_run {
+            out.push('\n');
+            blank_run = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.truncate(out.trim_end().len());
+    out
 }
 
 fn floor_char_boundary(s: &str, at: usize) -> usize {
@@ -306,6 +332,96 @@ JVBERi0xLjQK\r\n\
         for unwanted in ["<p>", "color:red", "alert(1)"] {
             assert!(!body.text.contains(unwanted), "{unwanted}: {}", body.text);
         }
+    }
+
+    fn html_mail(html: &str) -> String {
+        format!("Subject: x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n")
+    }
+
+    #[test]
+    fn layout_tables_read_as_their_text() {
+        let raw = html_mail(include_str!("testdata/layout-notification.html"));
+        let (_, body, _) = parse(raw.as_bytes());
+        assert_eq!(body.source, "html");
+        let lines: Vec<&str> = body.text.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            assert!(
+                !line.chars().any(|c| ('\u{2500}'..='\u{257f}').contains(&c)),
+                "box drawing on line {i}: {line:?}"
+            );
+            assert_eq!(line.trim_end(), *line, "trailing space on line {i}");
+            if i > 0 {
+                assert!(
+                    !(line.is_empty() && lines[i - 1].is_empty()),
+                    "two blank lines at {i}"
+                );
+            }
+        }
+        assert!(!lines.first().unwrap().is_empty());
+        assert!(!lines.last().unwrap().is_empty());
+        let mut from = 0;
+        for want in [
+            "Hey alex-example!",
+            "named **deploy-scripts** with the `repo` and `workflow` scopes was",
+            "If you did not add this token, remove it at once and change your password.",
+            "[Review your tokens][2]",
+            "visit [your security log][3].",
+            "because of a security event on your Example Code account.",
+            "[1]: https://example.com/",
+            "[2]: https://example.com/settings/tokens",
+            "[3]: https://example.com/settings/security-log",
+        ] {
+            let at = body.text[from..]
+                .find(want)
+                .unwrap_or_else(|| panic!("{want:?} missing or out of order:\n{}", body.text));
+            from += at + want.len();
+        }
+    }
+
+    #[test]
+    fn data_tables_keep_each_cell_together_and_rows_in_order() {
+        let html = "<table>\
+<tr><th>Name</th><th>Role</th><th>Started</th></tr>\
+<tr><td>Ada Example</td><td>Engineer on the platform team</td><td>5 January 2026</td></tr>\
+<tr><td>Bo Sample</td><td>Designer</td><td>17 March 2026</td></tr>\
+</table>";
+        let text = html_to_text(html);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "Name",
+                "Role",
+                "Started",
+                "Ada Example",
+                "Engineer on the platform team",
+                "5 January 2026",
+                "Bo Sample",
+                "Designer",
+                "17 March 2026",
+            ],
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn layout_padding_does_not_count_toward_the_cap() {
+        // Each spacer row came out as a line of padding the width of the
+        // table: enough of them once pushed a short mail over the cap.
+        let spacer = "<tr><td>&nbsp;</td></tr>".repeat(BODY_CAP / 200);
+        let sentence =
+            "This sentence is long enough to set the width of the one column in the table.";
+        let html = format!("<table>{spacer}<tr><td>{sentence}</td></tr>{spacer}</table>");
+        let (_, body, _) = parse(html_mail(&html).as_bytes());
+        assert!(!body.truncated);
+        assert_eq!(body.text, sentence);
+    }
+
+    #[test]
+    fn tidy_trims_lines_and_collapses_blank_runs() {
+        let messy = "\n \u{a0}\nfirst  \n\u{a0}\n\n \nsecond\t\nthird\n\n\n";
+        assert_eq!(tidy(messy), "first\n\nsecond\nthird");
+        assert_eq!(tidy(" \n\u{a0}\n"), "");
     }
 
     #[test]
