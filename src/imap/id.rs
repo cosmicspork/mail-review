@@ -8,8 +8,10 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-const MESSAGE_V1: u8 = 1;
-const CURSOR_V1: u8 = 2;
+use crate::adapter::{foreign_id, id_kind};
+
+const MESSAGE_V1: u8 = id_kind::IMAP_MESSAGE;
+const CURSOR_V1: u8 = id_kind::IMAP_CURSOR;
 
 /// Where a message was: enough to fetch it again, and to tell when it is no
 /// longer there.
@@ -31,6 +33,11 @@ impl MessageId {
     }
 
     pub fn parse(id: &str) -> Result<Self, String> {
+        if let Some(what) = foreign_id(id, &[MESSAGE_V1, CURSOR_V1]) {
+            return Err(format!(
+                "{id:?} is {what}, not a message id this IMAP account gave out"
+            ));
+        }
         let bad = || format!("{id:?} is not a message id this account gave out");
         let b = URL_SAFE_NO_PAD.decode(id.trim()).map_err(|_| bad())?;
         if b.len() < 10 || b[0] != MESSAGE_V1 {
@@ -73,6 +80,11 @@ impl Cursor {
     }
 
     pub fn parse(cursor: &str) -> Result<Self, String> {
+        if let Some(what) = foreign_id(cursor, &[MESSAGE_V1, CURSOR_V1]) {
+            return Err(format!(
+                "{cursor:?} is {what}, not a cursor a search of this IMAP account gave out"
+            ));
+        }
         let bad = || format!("{cursor:?} is not a cursor a search gave out");
         let b = URL_SAFE_NO_PAD.decode(cursor.trim()).map_err(|_| bad())?;
         if b.len() < 18 || b[0] != CURSOR_V1 {

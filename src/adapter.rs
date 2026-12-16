@@ -75,6 +75,10 @@ pub enum Error {
     /// What an approved write's card showed has changed since: nothing was
     /// saved.
     Stale(String),
+    /// The service holds the mailbox locked until a person acts on it (a
+    /// proton-local-api service that is sealed or logged out): nothing is
+    /// wrong with the call. `state` is the service's own name for it.
+    Locked { state: String, message: String },
 }
 
 impl fmt::Display for Error {
@@ -86,11 +90,41 @@ impl fmt::Display for Error {
             Error::Login(m) => write!(f, "login failed: {m}"),
             Error::Server(m) => write!(f, "server error: {m}"),
             Error::Stale(m) => write!(f, "stale: {m}"),
+            Error::Locked { message, .. } => write!(f, "{message}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+/// The first byte of each kind of opaque id the adapters mint (base64url of
+/// that byte and the id's fields), so that an id given to an account of the
+/// other adapter is refused by name rather than misread.
+pub(crate) mod id_kind {
+    pub const IMAP_MESSAGE: u8 = 1;
+    pub const IMAP_CURSOR: u8 = 2;
+    pub const PROTON_MESSAGE: u8 = 3;
+    pub const PROTON_CURSOR: u8 = 4;
+}
+
+/// When `raw` is an id another adapter minted, what it is, to say so.
+pub(crate) fn foreign_id(raw: &str, mine: &[u8]) -> Option<&'static str> {
+    use base64::Engine;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw.trim())
+        .ok()?;
+    let first = *b.first()?;
+    if mine.contains(&first) {
+        return None;
+    }
+    match first {
+        id_kind::IMAP_MESSAGE => Some("a message id from an IMAP account"),
+        id_kind::IMAP_CURSOR => Some("a search cursor from an IMAP account"),
+        id_kind::PROTON_MESSAGE => Some("a message id from a proton-local-api account"),
+        id_kind::PROTON_CURSOR => Some("a search cursor from a proton-local-api account"),
+        _ => None,
+    }
+}
 
 /// A date as search takes it, YYYY-MM-DD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -308,6 +342,24 @@ pub struct Reach {
     pub login: &'static str,
     /// What went wrong, when something did. Never holds a secret.
     pub error: Option<String>,
+    /// What the service says of itself, for a backend that reports a state
+    /// of its own (proton-local-api); absent for IMAP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceState>,
+}
+
+/// A service's own account of itself, as `status` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServiceState {
+    /// proton-local-api: `unsealed`, `sealed`, `logged_out` or
+    /// `awaiting_2fa`.
+    pub state: String,
+    /// What the state means for a call, in words.
+    pub meaning: String,
+    /// Whether the service saves drafts at all, when it said (it needs the
+    /// read login to say).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub writes_enabled: Option<bool>,
 }
 
 /// One backend, for one call. Each operation connects, logs in, does its

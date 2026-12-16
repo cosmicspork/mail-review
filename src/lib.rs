@@ -3,9 +3,8 @@
 //! reaches the mail server through a backend adapter and keeps nothing
 //! afterwards: no cache, no credential, no connection.
 //!
-//! The IMAP adapter answers the reads (`status`, `folders`, `search`, `read`,
-//! `thread`) and saves drafts. The proton-local-api adapter is not written
-//! yet.
+//! Two adapters answer the reads (`status`, `folders`, `search`, `read`,
+//! `thread`) and save drafts: IMAP, and proton-local-api.
 
 pub mod adapter;
 pub mod compose;
@@ -14,6 +13,8 @@ pub mod contract;
 pub mod imap;
 pub mod mcp;
 pub mod message;
+pub mod node;
+pub mod proton;
 #[cfg(unix)]
 pub mod serve;
 pub mod tools;
