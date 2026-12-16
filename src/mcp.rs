@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::adapter::{Error, Login};
 use crate::config::{self, Config};
 use crate::contract::{self, CallId, Caller, ContractEnv, NonceCache};
+use crate::node::{self, NodeSocket, Notices};
 use crate::tools;
 
 /// The newest protocol revision this server speaks, and the one it answers
@@ -161,8 +162,9 @@ pub fn definitions() -> Vec<Value> {
             "name": "status",
             "description": "The account a call would read: its adapter and server as \
                             configured, the credential the channel lends for it (by name, \
-                            never its secret) and whether the server accepts that login. \
-                            Changes nothing.",
+                            never its secret) and whether the server accepts that login; a \
+                            proton-local-api service also says whether it is sealed. Changes \
+                            nothing.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": read,
         }),
@@ -187,7 +189,8 @@ pub fn definitions() -> Vec<Value> {
                 "from": string("Sender address or name contains this."),
                 "to": string("A recipient's address or name contains this."),
                 "subject": string("Subject contains this."),
-                "text": string("Headers or body contain this."),
+                "text": string("Headers or body contain this; on a proton-local-api account, \
+                                the subject, sender or recipients only."),
                 "since": string("Received on or after this date, YYYY-MM-DD."),
                 "before": string("Received before this date, YYYY-MM-DD."),
                 "unread": { "type": "boolean", "description": "Only unread messages." },
@@ -225,7 +228,8 @@ pub fn definitions() -> Vec<Value> {
                             to finish and send. It never sends: mail-review has no way to. With \
                             in_reply_to the draft answers that message, threaded under it; with \
                             replace it takes the place of that draft, which is removed once the \
-                            new one is saved. Saved only once the operator has approved this \
+                            new one is saved (on a proton-local-api account, updated in place). \
+                            Saved only once the operator has approved this \
                             call, on a card showing the recipients, subject and body as they \
                             will be saved; refused as stale when the draft it replaces has \
                             changed since (call again for a fresh card). Answers with the new \
@@ -297,6 +301,10 @@ pub fn take_account(args: &Value) -> Result<(Option<String>, Value), String> {
     Ok((account, args))
 }
 
+/// The service states that keep mail locked until the operator acts, as
+/// proton-local-api names them.
+const LOCKED: [&str; 3] = ["sealed", "logged_out", "awaiting_2fa"];
+
 /// `mail-review serve`: every call verified against the node's signed caller
 /// context, its login lent with it, and a write run only with the node's
 /// approval.
@@ -307,7 +315,9 @@ pub struct Plugin {
     /// Read on each call, so an edit applies to the next one.
     pub data: PathBuf,
     /// The node's socket for `notify`, when the node passed one.
-    pub node_socket: Option<PathBuf>,
+    pub node: Option<NodeSocket>,
+    /// When the operator was last told that a mail service is locked.
+    pub notices: Notices,
 }
 
 impl Plugin {
@@ -359,7 +369,13 @@ impl Plugin {
                 answer["account"] = json!(name);
                 answer["config"] = configured.describe();
                 let login = fields.map(|f| Login::new(f.clone()));
-                answer["server"] = tools::server_status(&configured, login).await;
+                let server = tools::server_status(&configured, login).await;
+                if let Some(state) = server["service"]["state"].as_str()
+                    && LOCKED.contains(&state)
+                {
+                    self.tell_locked(&name, state).await;
+                }
+                answer["server"] = server;
             }
             Err(e) => {
                 answer["account"] = json!(account);
@@ -370,27 +386,66 @@ impl Plugin {
         answer
     }
 
-    /// The account's adapter, made with the login the call was lent for it.
+    /// The account's name and its adapter, made with the login the call was
+    /// lent for it.
     ///
-    /// An IMAP account reads and saves with its `mail` binding: the server
-    /// takes one login for both. `mail-write`, lent only to an approved
-    /// call, is the write token an HTTP adapter will save with, and is not
-    /// read here.
+    /// Every adapter reads with the `mail` binding. With `write`, the
+    /// `mail-write` binding (lent only to an approved call) goes with it:
+    /// proton-local-api saves drafts with that token, and an IMAP account,
+    /// whose server takes one login for both, saves with `mail` and ignores
+    /// it.
     fn backend(
         &self,
         account: Option<&str>,
         caller: &Caller,
         nothing: &str,
-    ) -> Result<tools::Backend, String> {
-        let configured = Config::load(&config::plugin_file(&self.data))
-            .and_then(|c| c.account(account).map(|(_, a)| a.clone()))?;
+        write: bool,
+    ) -> Result<(String, tools::Backend), String> {
+        let (name, configured) = Config::load(&config::plugin_file(&self.data))
+            .and_then(|c| c.account(account).map(|(n, a)| (n.to_string(), a.clone())))?;
         let credential = config::binding(config::READ_CREDENTIAL, account);
         let Some(fields) = caller.credentials.get(&credential) else {
             return Err(format!(
                 "the channel lent no {credential} login for this call, so nothing was {nothing}"
             ));
         };
-        tools::backend(&configured, Login::new(fields.clone())).map_err(|e| e.to_string())
+        let write = write
+            .then(|| {
+                caller
+                    .credentials
+                    .get(&config::binding(config::WRITE_CREDENTIAL, account))
+            })
+            .flatten()
+            .map(|f| Login::new(f.clone()));
+        let backend = tools::backend(&configured, Login::new(fields.clone()), write)
+            .map_err(|e| e.to_string())?;
+        Ok((name, backend))
+    }
+
+    /// Tell the operator, through the node, that the mail service of
+    /// `account` is locked (`state`): on the first locked answer after this
+    /// process started, then at most once an hour. Standalone there is no
+    /// node to tell. A notice that fails is logged and never fails the call.
+    async fn tell_locked(&self, account: &str, state: &str) {
+        let Some(node) = &self.node else { return };
+        if !self.notices.due() {
+            return;
+        }
+        if let Err(e) = node
+            .call("notify", node::locked_notice(account, state))
+            .await
+        {
+            eprintln!("mail-review: could not tell the operator the mail service is {state}: {e}");
+        }
+    }
+
+    /// `answer`, after telling the operator when it says the service is
+    /// locked.
+    async fn noticed<T>(&self, account: &str, answer: Result<T, Error>) -> Result<T, Error> {
+        if let Err(Error::Locked { state, .. }) = &answer {
+            self.tell_locked(account, state).await;
+        }
+        answer
     }
 
     /// One of the reads an adapter answers, with the login lent for it.
@@ -401,8 +456,11 @@ impl Plugin {
         args: &Value,
         caller: &Caller,
     ) -> Value {
-        let answer = match self.backend(account, caller, "read") {
-            Ok(backend) => backend.call(name, args).await.map_err(|e| e.to_string()),
+        let answer = match self.backend(account, caller, "read", false) {
+            Ok((account, backend)) => self
+                .noticed(&account, backend.call(name, args).await)
+                .await
+                .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         };
         match answer {
@@ -427,11 +485,14 @@ impl Plugin {
         draft.key = caller.approval_id.clone();
         let token = tools::Token::read(caller.preview_token.as_deref(), &draft)
             .map_err(|e| RpcError::new(-32602, e))?;
-        let backend = match self.backend(account, caller, "saved") {
+        let (account, backend) = match self.backend(account, caller, "saved", true) {
             Ok(b) => b,
             Err(e) => return Ok(tool_error(&e)),
         };
-        match backend.draft_save(&draft, &token).await {
+        match self
+            .noticed(&account, backend.draft_save(&draft, &token).await)
+            .await
+        {
             Ok(v) => Ok(tool_ok(&v)),
             Err(Error::Stale(m)) => Err(RpcError {
                 code: STALE,
@@ -490,11 +551,10 @@ impl Host for Plugin {
         let empty = json!({});
         let (account, args) = take_account(arguments.unwrap_or(&empty)).map_err(refused)?;
         let draft = tools::draft(&args).map_err(|e| refused(e.to_string()))?;
-        let backend = self
-            .backend(account.as_deref(), &caller, "read")
+        let (account, backend) = self
+            .backend(account.as_deref(), &caller, "read", false)
             .map_err(refused)?;
-        backend
-            .draft_preview(&draft)
+        self.noticed(&account, backend.draft_preview(&draft).await)
             .await
             .map_err(|e| refused(e.to_string()))
     }

@@ -119,7 +119,7 @@ fn caps_of<'a>(caps: impl Iterator<Item = &'a Capability<'a>>) -> HashSet<String
     .collect()
 }
 
-fn tls_config(trust: &TlsTrust) -> Result<ClientConfig, Error> {
+pub(crate) fn tls_config(trust: &TlsTrust) -> Result<ClientConfig, Error> {
     let mut roots = RootCertStore::empty();
     match trust {
         TlsTrust::System => {
@@ -1245,6 +1245,7 @@ impl Adapter for Imap {
                         reachable: false,
                         login: "not tried",
                         error: Some(e.to_string()),
+                        service: None,
                     };
                 }
             };
@@ -1257,6 +1258,7 @@ impl Adapter for Imap {
                     reachable: true,
                     login: "not tried",
                     error: Some(e.to_string()),
+                    service: None,
                 };
             }
             match self.log_in(client).await {
@@ -1266,17 +1268,20 @@ impl Adapter for Imap {
                         reachable: true,
                         login: "ok",
                         error: None,
+                        service: None,
                     }
                 }
                 Err(e @ Error::Login(_)) => Reach {
                     reachable: true,
                     login: "refused",
                     error: Some(e.to_string()),
+                    service: None,
                 },
                 Err(e) => Reach {
                     reachable: true,
                     login: "not tried",
                     error: Some(e.to_string()),
+                    service: None,
                 },
             }
         })
@@ -1285,6 +1290,7 @@ impl Adapter for Imap {
             reachable: false,
             login: "not tried",
             error: Some(format!("no answer within {} s", CALL_TIMEOUT.as_secs())),
+            service: None,
         })
     }
 

@@ -308,13 +308,25 @@ async fn a_write_needs_an_approval_an_account_and_its_login() {
         .await;
     assert_eq!(v["error"]["code"], -32602, "{v}");
 
+    // proton-local-api saves only with the write login, so without it
+    // nothing is tried.
     let args = json!({ "account": "proton", "subject": "Hi", "body": "" });
     let mut proton = lent();
     proton["mail-proton"] = json!({ "TOKEN": "t" });
     let v = plugin
+        .call(
+            "draft_save",
+            args.clone(),
+            Some(approved(&args, proton.clone())),
+        )
+        .await;
+    assert!(said(&v).contains("no write login (mail-write)"), "{v}");
+    assert!(said(&v).contains("nothing was saved"), "{v}");
+    proton["mail-write-proton"] = json!({ "TOKEN": "w" });
+    let v = plugin
         .call("draft_save", args.clone(), Some(approved(&args, proton)))
         .await;
-    assert!(said(&v).contains("not implemented yet"), "{v}");
+    assert!(said(&v).starts_with("server unreachable"), "{v}");
 }
 
 /// An IMAP account on a local port nothing listens on, so no test reaches
@@ -408,7 +420,7 @@ async fn reads_need_an_account_a_login_and_a_server() {
             Some(signed("folders", &args, None, proton)),
         )
         .await;
-    assert!(said(&v).contains("not implemented yet"), "{v}");
+    assert!(said(&v).starts_with("server unreachable"), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -768,4 +780,163 @@ async fn an_approved_draft_save_over_serve_saves_once_against_its_card() {
     assert_eq!(again["already_saved"], true, "{again}");
     assert_eq!(again["id"], replaced["id"]);
     assert_eq!(inbox_total(&mut plugin, &good).await, 1);
+}
+
+#[path = "proton/fake.rs"]
+mod fake;
+
+/// A node socket that answers every JSON-RPC call with an empty result and
+/// keeps what it was sent: the Authorization header and the body.
+fn fake_node(path: &Path) -> std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>> {
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let listener = tokio::net::UnixListener::bind(path).unwrap();
+    let kept = calls.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let kept = kept.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                // Headers, then Content-Length bytes of body.
+                loop {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= len {
+                            let auth = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("Authorization: "))
+                                .unwrap_or_default()
+                                .to_string();
+                            kept.lock()
+                                .unwrap()
+                                .push((auth, serde_json::from_str(body).unwrap()));
+                            break;
+                        }
+                    }
+                }
+                let answer = r#"{"jsonrpc":"2.0","id":1,"result":{"attempts":[]}}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    calls
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_service_is_told_to_the_operator_once_and_never_fails_the_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, service) = fake::start().await;
+    configure(
+        dir.path(),
+        &format!(
+            "default = \"home\"\n[accounts.home]\nadapter = \"proton-local-api\"\n\
+             base_url = \"{base}\"\n"
+        ),
+    );
+    let notices = fake_node(&dir.path().join("node.sock"));
+    let mut plugin = Plugin::start(dir.path()).await;
+    let lent = json!({ "mail": { "TOKEN": fake::READ_TOKEN } });
+
+    // Unsealed: answered, and nothing is told.
+    let args = json!({});
+    let v = plugin
+        .call(
+            "folders",
+            args.clone(),
+            Some(signed("folders", &args, None, lent.clone())),
+        )
+        .await;
+    let (is_error, folders) = text(&v);
+    assert!(!is_error, "{v}");
+    assert_eq!(folders["folders"][0]["role"], "inbox", "{folders}");
+    assert!(notices.lock().unwrap().is_empty());
+
+    service.set_state("sealed");
+    for _ in 0..3 {
+        let v = plugin
+            .call(
+                "folders",
+                args.clone(),
+                Some(signed("folders", &args, None, lent.clone())),
+            )
+            .await;
+        let (is_error, said) = text(&v);
+        assert!(is_error, "{v}");
+        let said = said.as_str().unwrap();
+        assert!(said.contains("sealed"), "{said}");
+        assert!(said.contains("Nothing is wrong with this call"), "{said}");
+    }
+    // status reports it and does not fail.
+    let v = plugin
+        .call(
+            "status",
+            args.clone(),
+            Some(signed("status", &args, None, lent.clone())),
+        )
+        .await;
+    let (is_error, s) = text(&v);
+    assert!(!is_error, "{v}");
+    assert_eq!(s["server"]["service"]["state"], "sealed", "{s}");
+    assert_eq!(s["server"]["login"], "ok", "{s}");
+
+    let told = notices.lock().unwrap().clone();
+    assert_eq!(told.len(), 1, "told once, not on every call: {told:?}");
+    let (auth, call) = &told[0];
+    assert_eq!(auth, &format!("Bearer {TOKEN}"));
+    assert_eq!(call["method"], "notify");
+    assert_eq!(call["params"]["title"], "Mail service sealed");
+    assert!(
+        call["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("account home"),
+        "{call}"
+    );
+    assert!(!call.to_string().contains(fake::READ_TOKEN));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notice_that_cannot_be_sent_does_not_fail_the_call() {
+    // No node listens on the socket serve is given.
+    let dir = tempfile::tempdir().unwrap();
+    let (base, service) = fake::start().await;
+    configure(
+        dir.path(),
+        &format!("[accounts.home]\nadapter = \"proton-local-api\"\nbase_url = \"{base}\"\n"),
+    );
+    service.set_state("sealed");
+    let mut plugin = Plugin::start(dir.path()).await;
+    let args = json!({ "account": "home" });
+    let lent = json!({ "mail-home": { "TOKEN": fake::READ_TOKEN } });
+    let v = plugin
+        .call(
+            "folders",
+            args.clone(),
+            Some(signed("folders", &args, None, lent)),
+        )
+        .await;
+    let (is_error, said) = text(&v);
+    assert!(is_error, "{v}");
+    assert!(said.as_str().unwrap().contains("sealed"), "{said}");
 }

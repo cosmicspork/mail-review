@@ -161,7 +161,7 @@ pub fn parse(raw: &[u8]) -> (Headers, Body, Vec<Attachment>) {
     (headers_of(&m), body, attachments)
 }
 
-fn no_body() -> Body {
+pub(crate) fn no_body() -> Body {
     Body {
         text: String::new(),
         source: "none",
@@ -169,7 +169,9 @@ fn no_body() -> Body {
     }
 }
 
-fn text_body(text: &str, source: &'static str) -> Body {
+/// `text` as a body: line endings made LF, trailing space dropped, and cut
+/// at [`BODY_CAP`].
+pub(crate) fn text_body(text: &str, source: &'static str) -> Body {
     let normal = text.replace("\r\n", "\n");
     let (text, truncated) = cap(normal.trim_end(), BODY_CAP);
     Body {

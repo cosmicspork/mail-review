@@ -5,7 +5,7 @@
 //! the contract's own variables.
 
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::Router;
@@ -17,6 +17,7 @@ use serde_json::Value;
 
 use crate::contract::{ContractEnv, NonceCache};
 use crate::mcp::{self, Plugin};
+use crate::node::{NodeSocket, Notices};
 
 /// The contract version this build serves.
 pub const CONTRACT: &str = "1";
@@ -42,7 +43,8 @@ pub fn plugin(
         env: ContractEnv::new(&token, &key)?,
         nonces: NonceCache::default(),
         data: data.to_path_buf(),
-        node_socket: node_socket.map(PathBuf::from),
+        node: node_socket.map(|p| NodeSocket::new(p, &token)),
+        notices: Notices::default(),
     })
 }
 

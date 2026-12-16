@@ -764,7 +764,7 @@ async fn tools_and_the_cli_answer_in_json() {
     seed(&srv, &user).await;
 
     let account = srv.account(Tls::Implicit, TlsTrust::Pem(srv.ca.clone()));
-    let backend = tools::backend(&account, srv.login(&user, &srv.password)).unwrap();
+    let backend = tools::backend(&account, srv.login(&user, &srv.password), None).unwrap();
     let page = backend
         .call("search", &json!({ "subject": "kickoff", "limit": 2 }))
         .await

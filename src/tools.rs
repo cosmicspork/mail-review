@@ -12,6 +12,7 @@ use crate::compose::{self, MAX_RECIPIENTS};
 use crate::config::Account;
 use crate::contract;
 use crate::imap::Imap;
+use crate::proton::ProtonLocalApi;
 
 /// The longest search text taken.
 const MAX_TEXT: usize = 1000;
@@ -22,14 +23,19 @@ pub const ADAPTER_READS: [&str; 4] = ["folders", "search", "read", "thread"];
 /// The account's adapter, for one call.
 pub enum Backend {
     Imap(Imap),
+    ProtonLocalApi(ProtonLocalApi),
 }
 
-pub fn backend(account: &Account, login: Login) -> Result<Backend, Error> {
+/// The adapter for `account`, reading with `login`. `write` is the login an
+/// approved save is lent for writing (`mail-write`): proton-local-api saves
+/// drafts with it, and IMAP, whose server takes one login for both, ignores
+/// it.
+pub fn backend(account: &Account, login: Login, write: Option<Login>) -> Result<Backend, Error> {
     match account {
         Account::Imap { .. } => Ok(Backend::Imap(Imap::new(account, login)?)),
-        Account::ProtonLocalApi { .. } => Err(Error::Input(
-            "the proton-local-api adapter is not implemented yet: nothing was read or saved".into(),
-        )),
+        Account::ProtonLocalApi { .. } => Ok(Backend::ProtonLocalApi(ProtonLocalApi::new(
+            account, login, write,
+        )?)),
     }
 }
 
@@ -37,24 +43,28 @@ impl Backend {
     pub async fn check(&self) -> Reach {
         match self {
             Backend::Imap(a) => a.check().await,
+            Backend::ProtonLocalApi(a) => a.check().await,
         }
     }
 
     pub async fn call(&self, tool: &str, args: &Value) -> Result<Value, Error> {
         match self {
             Backend::Imap(a) => call(a, tool, args).await,
+            Backend::ProtonLocalApi(a) => call(a, tool, args).await,
         }
     }
 
     pub async fn draft_preview(&self, draft: &Draft) -> Result<Value, Error> {
         match self {
             Backend::Imap(a) => draft_preview(a, draft).await,
+            Backend::ProtonLocalApi(a) => draft_preview(a, draft).await,
         }
     }
 
     pub async fn draft_save(&self, draft: &Draft, token: &Token) -> Result<Value, Error> {
         match self {
             Backend::Imap(a) => draft_save(a, draft, token).await,
+            Backend::ProtonLocalApi(a) => draft_save(a, draft, token).await,
         }
     }
 }
@@ -430,7 +440,7 @@ pub async fn draft_save<A: Adapter>(adapter: &A, d: &Draft, token: &Token) -> Re
 /// login, or why it was not asked.
 pub async fn server_status(account: &Account, login: Option<Login>) -> Value {
     let lent = login.is_some();
-    match backend(account, login.unwrap_or_default()) {
+    match backend(account, login.unwrap_or_default(), None) {
         Err(e) => json!({ "checked": false, "error": e.to_string() }),
         Ok(b) => {
             let mut reach = serde_json::to_value(b.check().await).expect("JSON serializes");
@@ -592,14 +602,5 @@ mod tests {
         assert_eq!(code("two\nlines"), "`two lines`");
         assert_eq!(clip("abcdef", 3), "abc...");
         assert_eq!(clip("abc", 3), "abc");
-    }
-
-    #[test]
-    fn proton_local_api_is_not_written_yet() {
-        let account = Account::ProtonLocalApi {
-            base_url: "http://127.0.0.1:1".into(),
-        };
-        let e = backend(&account, Login::default()).err().unwrap();
-        assert!(e.to_string().contains("not implemented yet"), "{e}");
     }
 }

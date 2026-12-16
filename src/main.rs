@@ -15,9 +15,9 @@ use mail_review::tools;
 /// Standalone, the accounts come from config.toml in
 /// $XDG_CONFIG_HOME/mail-review (or ~/.config/mail-review), and each
 /// account's login from the environment: MAIL_REVIEW_<ACCOUNT>_USERNAME and
-/// MAIL_REVIEW_<ACCOUNT>_PASSWORD for IMAP, the account name upper-cased
-/// with anything but letters and digits as `_`. Every command answers in
-/// JSON.
+/// MAIL_REVIEW_<ACCOUNT>_PASSWORD for IMAP, MAIL_REVIEW_<ACCOUNT>_TOKEN for
+/// proton-local-api, the account name upper-cased with anything but letters
+/// and digits as `_`. Every command answers in JSON.
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -178,7 +178,8 @@ async fn read_tool(common: &Common, tool: &str, args: Value) -> Result<(), Strin
             login_vars(name, configured).join(" and ")
         ));
     }
-    let backend = tools::backend(configured, Login::new(fields)).map_err(|e| e.to_string())?;
+    let backend =
+        tools::backend(configured, Login::new(fields), None).map_err(|e| e.to_string())?;
     let answer = backend.call(tool, &args).await.map_err(|e| e.to_string())?;
     print(&answer);
     Ok(())
