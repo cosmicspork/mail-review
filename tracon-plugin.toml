@@ -1,5 +1,5 @@
 name = "mail-review"
-version = "0.1.0"
+version = "0.2.0"
 contract = 1
 exec = ["bin/mail-review", "serve"]
 # No egress listed: the mail servers are whatever each instance's plugin.toml
