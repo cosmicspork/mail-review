@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/cosmicspork/mail-review/compare/v0.2.0...v0.2.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* render HTML mail without table layout, borders or padding ([#8](https://github.com/cosmicspork/mail-review/issues/8)) ([6206bd3](https://github.com/cosmicspork/mail-review/commit/6206bd3ff8861b3050f93e6819ea79b0913561e7))
+
 ## [0.2.0](https://github.com/cosmicspork/mail-review/compare/v0.1.0...v0.2.0) (2026-12-16)
 
 
