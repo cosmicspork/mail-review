@@ -1,6 +1,6 @@
 [package]
 name = "mail-review"
-version = "0.2.0"
+version = "0.2.1"
 license = "MIT"
 edition = "2024"
 description = "Mail for agents that reads and saves drafts, never sends, and saves nothing without review"
