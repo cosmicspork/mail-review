@@ -34,7 +34,7 @@ What the reads promise (as IMAP does them; see [Over proton-local-api](#over-pro
 - **Nothing is marked read.** Folders are opened with `EXAMINE` (read-only) and bodies fetched with `BODY.PEEK[]`, so no flag changes.
 - **Ids are opaque.** A message id names the folder, its UIDVALIDITY and the message's UID, encoded together; pass it back as given. When the message has moved or the folder was rebuilt, `read` and `thread` say "message no longer at this id" rather than guess.
 - **Search is paged by cursor.** Rows come newest first (by arrival in the folder), at most 50 a page (20 unless asked). A page holds `total`, the number that match, and `next_cursor` while more remain; pass it back as `cursor` with the same conditions. A cursor from another search, or from before the folder was rebuilt, is refused.
-- **Bodies are text.** HTML is converted (links kept as numbered footnotes), and a body is cut at 64 KiB of text with a marker saying where. Attachments are listed by name, type and size and never fetched. A message over 64 MiB is read by its header only.
+- **Bodies are text.** HTML is converted (links kept as numbered footnotes, tables read a cell at a time with no borders or padding), and a body is cut at 64 KiB of text with a marker saying where. Attachments are listed by name, type and size and never fetched. A message over 64 MiB is read by its header only.
 - **Threads say how they were found.** With the server's `THREAD=REFERENCES` the conversation is the server's; without it, it is derived from the Message-ID, In-Reply-To and References fields. Either way it is looked for in the folder of the message asked about, and `method` says which. At most the 50 newest messages are returned; `omitted` counts the rest.
 
 What `draft_save` promises:
