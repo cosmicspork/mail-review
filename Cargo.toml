@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
 axum = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = "3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
